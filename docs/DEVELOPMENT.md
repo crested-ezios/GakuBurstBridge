@@ -59,6 +59,6 @@ MinHook 的许可见 `deps/minhook/LICENSE.txt` 和[第三方通知](../THIRD_PA
 
 ## 开发分支与来源
 
-从 `main` 创建发行标签，日常功能合入 `dev`。将发行修复合回 `dev`，按成熟功能向 `main` 交付。
+采用五级分支与发布语义：`feature/*` -> `dev` -> `main` -> `vX.Y.Z` tag -> GitHub Release。日常功能经 `feature/*` 合入 `dev`，按成熟版本向 `main` 交付并打 `vX.Y.Z` 发行标签，将发行修复合回 `dev`。
 
-`SOURCE_PROVENANCE.json` 与 `SOURCE_REVIEW.md` 记录 v0.1.0 发行基线的来源与评审。多人上下文增量来自旧开发线提交 `b973445`，可在 `dev` 的 Git 历史中审查。
+`SOURCE_PROVENANCE.json` 与 `SOURCE_REVIEW.md` 记录 `v0.1.0` 发行基线的来源与评审。此后 `src/GakuBurstBridge.rc` 已升级至 `0.2.0`，且自 `v0.1.0` 之后的多上下文增量（最初从旧开发线提交 `b973445` 移植，随后扩展为动态 `std::deque` 上下文）与场景外力过滤等改动均直接记录在 `dev` / `main` 的 Git 历史中，未对 `SOURCE_PROVENANCE.json` 做回溯重写。

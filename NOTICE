@@ -11,5 +11,5 @@ and source copyright headers are retained separately; the project MIT license
 does not relicense those components. SOURCE_PROVENANCE.json records the exact
 selected bytes and distinguishes project source, staging changes and vendor.
 
-This is a local source staging checkpoint, not a public release or a new game
-compatibility/visual acceptance claim. No remote is configured.
+Public source and versioned releases are distributed via GitHub Releases; source
+inclusion alone does not constitute a new game compatibility or visual acceptance claim.

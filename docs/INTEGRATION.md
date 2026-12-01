@@ -2,13 +2,13 @@
 
 > 本文档由机器生成，尚未经过开发者完整人工审阅。
 
-## 三演员上下文（ABI v3）
+## 多演员上下文（ABI v3）
 
 `GakuBurstBridge_GetApi(3, GbbApiV3*)` 返回新的上下文函数表。原 ABI v2 的表大小、结构与全局单演员语义保留；v3 的 Config、Frame、Status、Perf 载荷仍使用版本 2。宿主必须同时校验表的 size/version 和所有函数指针。
 
-v3 最多创建三个非零 `GbbContext`。token 只表示本进程中的一次演员生命周期；销毁后不能复用，旧 token 返回 `GBB_E_CONTEXT`，容量满返回 `GBB_E_CAPACITY`。首次有效 Publish 固定其 actor；换演员应销毁并新建，Animator/rig 重绑则递增该上下文 generation。创建、销毁、发布、清理保持 Unity 主线程限制，状态与性能查询只读。只有一个模块级 Shutdown，任意线程调用后取消所有上下文。
+v3 基于动态 `std::deque` 容器管理非零 `GbbContext`，支持按需动态扩展多人上下文数量；`include/GakuBurstBridge.h` 中的 `GBB_MAX_CONTEXTS`（3）仅作为旧版源码兼容常量保留，不再作为运行时上限。token 只表示本进程中的一次演员生命周期；销毁后不能复用，旧 token 返回 `GBB_E_CONTEXT`，仅当 token 耗尽或无法分配槽位时返回 `GBB_E_CAPACITY`。首次有效 Publish 固定其 actor；换演员应销毁并新建，Animator/rig 重绑则递增该上下文 generation。创建、销毁、发布、清理保持 Unity 主线程限制，状态与性能查询只读。只有一个模块级 Shutdown，任意线程调用后取消所有上下文。
 
-每个上下文保留独立快照、stream handle、generation、故障、诊断和 Quartz/Swing 配对状态。实际 job 的 hair/arm 双指纹必须唯一命中一个上下文，否则原样转发；发布与其他上下文指纹冲突会拒绝并取消本次上下文，不清除另一个演员。原生 worker 使用固定槽位的稳定 runtime 和快照副本，不访问 Unity 元数据、不分配上下文，也不保存 AnimationStream 指针。销毁取消 generation，但保留 runtime 内存到进程退出，因此已在执行的 worker 不会访问已释放上下文。整模块 shutdown 门禁同时阻止各上下文开始新的 stream 写入。
+每个上下文保留独立快照、stream handle、generation、故障、诊断和 Quartz/Swing 配对状态。实际 job 的 hair/arm 双指纹必须唯一命中一个上下文，否则原样转发；发布与其他上下文指纹冲突会拒绝并取消本次上下文，不清除另一个演员。`std::deque` 中的上下文槽位与堆上 `runtime` 指针在主线程动态扩充时保持地址稳定，原生 worker 仅使用已建立的稳定 `runtime` 与快照副本，不访问 Unity 元数据、不在 worker 路径分配上下文，也不保存 AnimationStream 指针。销毁取消 generation 并释放 token（槽位可供后续 `create_context` 复用，但旧 token 永不复用），`runtime` 内存保留到进程退出，因此已在执行的 worker 不会访问已释放上下文。整模块 shutdown 门禁同时阻止各上下文开始新的 stream 写入。
 
 `clear_context(token, flags)` 只清该演员；`get_context_status` 与 `get_context_perf` 不会返回别人的最近一次成功。宿主应检查 token 对应 actor、generation、源帧与数据时效，按演员单独降级 fallback。失败的 clear/destroy 不能被宿主当作“没有待取消写入”：必须保留 token 和未确认状态，直到成功取消或场景销毁处理。BeforeQuartz 与 sleeve 诊断仍为显式开关，默认关闭。旧 v2 桥可仅由固定主演员使用，其他演员的 fallback 状态须明确显示，不能将其标成多人原生成功。
 
@@ -39,7 +39,7 @@ shutdown 是终止会话，不能在同一进程重新 configure / publish / cle
 
 GakuMotion 在需要原生物理时，从宿主提供的 `pluginsRoot/GakuBurstBridge.dll` 加载配套伴生库；标准安装路径为游戏目录下的 `GakuLoader/plugins/GakuBurstBridge.dll`。GakuLoader 扫描插件时跳过这个辅助 DLL，由 GakuMotion 按需调用；它不是独立的 Loader 插件。加载使用受控 DLL 搜索标志，不搜索当前工作目录或环境 PATH。历史版本曾使用 `gakumas-local/GakuMotion/GakuBurstBridge.dll`，新包不使用该路径。
 
-先解析唯一导出 `GakuBurstBridge_GetApi`，再请求 `GBB_API_VERSION=2`。每个调用方拥有的结构体设置 `size=sizeof(结构体)`、`version=GBB_API_VERSION`，reserved 字段清零。函数表版本、结构大小和所有必需函数指针校验通过后，才能调用。加载失败、导出缺失、版本拒绝、configure 失败都返回 fallback；不得继续调用空指针或不兼容函数表。
+先解析入口导出 `GakuBurstBridge_GetApi`（注：它并非唯一导出函数，库同时导出可选能力探测函数 `GakuBurstBridge_SupportsSceneForceFilter`），再按需请求 `GBB_API_VERSION`（2，单演员 `GbbApi`）或 `GBB_API_VERSION_V3`（3，多演员上下文 `GbbApiV3`）。两种 ABI 共用 v2 载荷结构体（`GbbConfig`、`GbbFrame`、`GbbStatus`、`GbbPerf`）；每个调用方拥有的结构体须正确设置 `size=sizeof(结构体)` 与对应 `version`（`GbbApi` 与载荷使用 `GBB_API_VERSION`，`GbbApiV3` 函数表使用 `GBB_API_VERSION_V3`），reserved 字段清零。函数表版本、结构大小和所有必需函数指针校验通过后，才能调用。加载失败、导出缺失、版本拒绝、configure 失败都返回 fallback；不得继续调用空指针或不兼容函数表。
 
 `GbbResult` 的 `GBB_PENDING` 表示尚未从活跃官方动画 job 找到支持的入口。等待状态不是注入成功。`GBB_E_*` 表示明确失败；主功能继续播放，并在 UI / 低频状态里说明实际使用 fallback。不能每帧反复重试 LoadLibrary 或打印同一条失败。
 

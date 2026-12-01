@@ -65,7 +65,7 @@ GakuBurstBridge 是 [GakuMotion](https://github.com/crested-ezios/GakuMotion) �
 # 编译 Release（产物输出为 build/GakuBurstBridge.dll）
 powershell -NoProfile -File build.ps1
 
-# 编译并运行合成测试套件（覆盖 ABI、Core、Quartz 与 Sleeve 测试）
+# 编译并运行全部 5 个合成测试套件（覆盖 ABI、Core、Quartz、Sleeve 与 Multi-Context 测试）
 $bridgeTestTemp = Join-Path (Get-Location) ('build/test-temp-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $bridgeTestTemp -Force | Out-Null
 $env:TEMP = $bridgeTestTemp
@@ -84,5 +84,5 @@ powershell -NoProfile -File build.ps1 -RunTests
 - [文档索引导航](docs/README.md)
 - [C ABI v2/v3 接口定义](include/GakuBurstBridge.h) 与 [集成契约](docs/INTEGRATION.md)
 - [客户端更新维护指南](docs/MAINTENANCE_SOP.md)
-- [构建验证记录](docs/VALIDATION.md)
+- [开发者构建与首次接入](docs/DEVELOPMENT.md)
 - 源码遵循 [MIT 许可证](LICENSE)，第三方通知见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，第三方依赖许可与声明见上述通知及 `deps/minhook/LICENSE.txt`。

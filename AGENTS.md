@@ -1,6 +1,6 @@
-# GakuBurstBridge staging 工作规约
+# GakuBurstBridge 工作规约
 
-在 `git-work/GakuBurstBridge` 中，`main` 是稳定发行工作树，`dev` 是开发工作树。
+在 `git-work/GakuBurstBridge` 中，仓库采用五级分支与发布语义：`feature/*` -> `dev` -> `main` -> `vX.Y.Z` tag -> GitHub Release。其中 `feature/*` 用于功能开发或隔离改动，`dev` 是日常开发集成分支工作树，`main` 是稳定发行主线工作树，经 `main` 创建 `vX.Y.Z` 标签后发布 GitHub Release。
 
 - 保留旧仓库、历史、真实素材和工作区中已有的其他改动。
 - 远端写入、发布与部署按当前任务授权执行。

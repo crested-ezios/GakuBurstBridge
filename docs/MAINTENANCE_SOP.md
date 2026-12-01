@@ -10,7 +10,7 @@
 > 
 > 本仓库主要使用 **Codex + ChatGPT 6.1 Sol** 辅助开发。AI 生成的适配结果仍须经过实际编译、运行和必要的人工验收。
 
-适用：Windows x64 的 GakuBurstBridge 维护者。参考 profile 为 `gakumas-burst-20261008-windows-x64`；其中日期是参考标识，不是当前游戏版本号。读者应能编译 C++ DLL、看懂指针和结构体、使>用 Git；定位改变的入口还需要辨认基本 x64 指令。不了解某条指令时，先保持 fallback，再查证，不以“地址好像接近”代替确认。
+适用：Windows x64 的 GakuBurstBridge 维护者。参考 profile 为 `gakumas-burst-20261008-windows-x64`；其中日期是参考标识，不是当前游戏版本号。读者应能编译 C++ DLL、看懂指针和结构体、使用 Git；定位改变的入口还需要辨认基本 x64 指令。不了解某条指令时，先保持 fallback，再查证，不以“地址好像接近”代替确认。
 
 这份 SOP 的产物是一份能审查的适配证据和候选 DLL。流程不会自动修复未来的 Unity ABI。常规 GakuMotion 播放与内建弹簧物理不需要维护者处理 Burst；当前默认优先尝试原生后端，缺少或不能使用 Bridge 时会回退。
 
