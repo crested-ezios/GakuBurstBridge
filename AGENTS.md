@@ -1,8 +1,9 @@
 # GakuBurstBridge 工作规约
 
-在 `git-work/GakuBurstBridge` 中，仓库采用五级分支与发布语义：`feature/*` -> `dev` -> `main` -> `vX.Y.Z` tag -> GitHub Release。其中 `feature/*` 用于功能开发或隔离改动，`dev` 是日常开发集成分支工作树，`main` 是稳定发行主线工作树，经 `main` 创建 `vX.Y.Z` 标签后发布 GitHub Release。
+在 `git-work/GakuBurstBridge` 中，仓库采用五级分支与发布语义：`feature/*` -> `dev` -> `main` -> `vX.Y.Z` tag -> GitHub Release。其中 `feature/*` 用于功能开发或隔离改动，`dev` 是日常开发集成分支工作树，`main` 是经过一段时间验证的 `dev` 快照（基本可用），`vX.Y.Z` 标签是通过验收的正式发行快照，用于发布 GitHub Release。
 
-- 保留旧仓库、历史、真实素材和工作区中已有的其他改动。
+- 保留现有 Git 历史、真实素材和工作区中已有的其他改动。
+- 临时交接与过程记录放在本地 `DevAgents/handoffs/`（已 gitignore）；持久化规范与契约文档放在 `docs/`，不使用 `docs/history/`。
 - 远端写入、发布与部署按当前任务授权执行。
 - 不得部署到游戏、启动/终止/重启游戏、连接游戏进程或加载游戏 DLL。
 - 只允许 MSVC Windows x64 构建与合成测试；ABI 测试只加载本次构建的 Bridge DLL。
