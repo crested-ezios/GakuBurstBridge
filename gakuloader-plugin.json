@@ -1,0 +1,56 @@
+{
+  "schema": "gakuloader-plugin/1",
+  "id": "gaku.burst-bridge",
+  "kind": "plugin",
+  "systemPlugin": false,
+  "name": "GakuBurstBridge",
+  "summary": "Optional Windows x64 native Burst Swing physics companion library loaded on demand by GakuMotion.",
+  "localizedSummaries": {
+    "en": "Optional Windows x64 native Burst Swing physics companion library loaded on demand by GakuMotion.",
+    "zh-Hans": "由 GakuMotion 按需加载的可选 Windows x64 原生 Burst Swing 物理伴生库。",
+    "ja": "GakuMotion がオンデマンドで読み込むオプションの Windows x64 ネイティブ Burst Swing 物理コンパニオンライブラリ。"
+  },
+  "authors": [
+    "GakuBurstBridge Contributors",
+    "crested-ezios"
+  ],
+  "license": "MIT",
+  "categories": [
+    "physics",
+    "companion"
+  ],
+  "tags": [
+    "physics",
+    "burst-swing",
+    "companion-dll",
+    "gakumotion"
+  ],
+  "links": {
+    "repository": "https://github.com/crested-ezios/GakuBurstBridge",
+    "issues": "https://github.com/crested-ezios/GakuBurstBridge/issues",
+    "homepage": "https://github.com/crested-ezios/GakuBurstBridge"
+  },
+  "compatibility": {
+    "minLoaderVersion": ">=1.1.0",
+    "abiVersion": 1
+  },
+  "dependencies": [
+    {
+      "id": "gakumotion",
+      "versionRange": ">=0.1.0",
+      "kind": "required"
+    }
+  ],
+  "conflicts": [],
+  "release": {
+    "provider": "github-releases",
+    "assetPattern": "GakuBurstBridge-*-win-x64.zip",
+    "prereleaseAssetPattern": "GakuBurstBridge-*-win-x64.zip"
+  },
+  "install": {
+    "layout": "plugins-root",
+    "entryDll": "GakuBurstBridge.dll",
+    "auxiliaryDlls": [],
+    "preservePaths": []
+  }
+}
