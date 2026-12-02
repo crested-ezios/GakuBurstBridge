@@ -11,9 +11,9 @@
     "ja": "GakuMotion がオンデマンドで読み込むオプションの Windows x64 ネイティブ Burst Swing 物理コンパニオンライブラリ。"
   },
   "authors": [
-    "GakuBurstBridge Contributors",
     "crested-ezios"
   ],
+  "maintainers": [],
   "license": "MIT",
   "categories": [
     "physics",
