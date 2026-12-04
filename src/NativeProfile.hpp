@@ -4,12 +4,16 @@
 #include <cstring>
 
 namespace gbb::profile {
-// A measured ABI profile, not a signature scanner. Update only after the SOP's
-// offline and in-game verification. Disk hashes and field definitions live in profiles/supported-build-20261008.json.
+// Measured fallback profile. Disk hashes and field definitions live in
+// profiles/supported-build-20261008.json.
 inline constexpr char Name[] = "gakumas-burst-20261008-windows-x64";
 inline constexpr int BoxHeader = 16, StreamSize = 56, HandleSize = 12;
 inline constexpr int Hair = 80, Arm = 144, Swing = 208, SwingTime = 556;
 inline constexpr int SwingRootHandle = 0x10, SwingHipsHandle = 0x28, ReadOnlyHandleIsStream = 0x14;
+struct JobLayout {
+    int hair{Hair}, arm{Arm}, swing{Swing}, time{SwingTime};
+    bool Legacy() const { return hair == Hair && arm == Arm && swing == Swing && time == SwingTime; }
+};
 inline constexpr uint32_t DeltaSlot = 0x1585c0;
 struct Variant { uint32_t begin, end, returned; };
 inline constexpr Variant Variants[] = {
