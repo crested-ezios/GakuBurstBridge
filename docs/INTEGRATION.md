@@ -14,7 +14,7 @@ v3 基于动态 `std::deque` 容器管理非零 `GbbContext`，支持按需动�
 
 本轮离线三上下文测试覆盖真实模拟 Publish、实际 job 路由、同 worker 的 A/B Quartz 配对交错、单演员故障/清理、token 失效与全局退出。尚无当前客户端三人场景的加载、原生 job 或视觉验收；三人指纹唯一性及发型/服装呈现仍须实机验证。
 
-本文以 `include/GakuBurstBridge.h` 中的 v2 与 v3 接口为依据。`src/NativeProfile.hpp` 是运行时支持门禁的权威实现；`profiles/supported-build-20261008.json` 是只读工具的参考记录，修改后者不会修改 DLL。
+本文以 `include/GakuBurstBridge.h` 中的 v2 与 v3 接口为依据。运行时入口验证由 `src/SwingDiscovery.hpp` 和 `src/NativeProfile.hpp` 实现。`profiles/supported-build-20261008.json` 供离线工具读取。
 
 ## 所有权与线程
 
@@ -54,6 +54,18 @@ GakuMotion 在需要原生物理时，从宿主提供的 `pluginsRoot/GakuBurstB
 原生库同时匹配 job 中 hair 和 arm 两个 NativeArray 数据指针来识别目标 Actor；“发现某个 Swing 流”“Binder 地址一样”“角色看起来是同一人”都不足以代替双重身份验证。快照的年龄上限、generation、有限 quaternion 和可解析 handle 是每次实际写入的条件。
 
 输入来自上一轮已完成的主线程输出，因此当前方案通常有一帧延迟。读取回同一 local quaternion 能证明该次读写对应，不能单独证明整个 stream 世界空间与最终画面完全相同。世界 Head / Hips 诊断用于调查，常规发布关闭，避免额外读写开销。
+
+## Swing 入口发现
+
+Bridge 从当前 IL2CPP 元数据读取 Campus job 的 hair、arm、Swing 与 `_time` 偏移，并检查内联类型、NativeArray 数据指针位置和字段范围。主线程扫描已加载的 Burst PE 可执行节，核对实际 unwind 函数、先 Quartz 后 Swing 的调用参数，以及 Swing 读取和累加 `_time` 的指令。工作线程必须实际经过候选的 `GetDeltaTime` 调用，且 RIP 相对槽仍指向已解析的游戏 icall。随后主线程才安装 Swing 钩子。自动发现的钩子也会核对每次调用 Swing 的 wrapper 返回地址。
+
+已匹配固定参考的客户端继续报告 `gakumas-burst-20261008-windows-x64`。成功自动发现后，`GbbStatus.profile` 为 `gakumas-burst-structural-windows-x64`。Trace JSON 中的 `swing_discovery` 记录候选数量和元数据偏移。无法核验时保持原版求解并由宿主回退。自动发现仅启用 Swing 路径，BeforeQuartz、袖口诊断和外力过滤依赖各自的入口验证。
+
+## 显式重置 Swing
+
+宿主可选解析 `GakuBurstBridge_ResetActorSwing(context, actor, animator)`。v2 传零，v3 传活跃上下文 token。Unity 主线程在目标图求值已结束且下次求值尚未开始时调用，可用在明确的 seek 或 teleport 边界。调用须先于这次边界的 `clear`、销毁或重新提交，并要求目标仍有已核验的注入绑定。Bridge 检查当前的角色、Animator、动画扩展、rig 及双 NativeArray 指纹。
+
+重置调用游戏的 `CampusActorController.ResetModel`，使用当前服装的骨骼初态和预热设置，保留风的累计时间。成功后该上下文的旧姿态被取消，宿主须在下次求值前提交新姿态。过期 token、换装后的旧绑定及缺失的运行时元数据返回对应错误，由宿主按常规路径清理并回退。普通 `clear`、抓帧清理和销毁仅取消 Bridge 输入。来源为 DMM 2026-11-08 dump 的 `CampusActorController.ResetModel`、`CampusActorAnimationRig.ResetDynamicBone` 与 `ResetBreastBone`。
 
 ## BeforeQuartz 同源输入实验（默认关闭）
 
