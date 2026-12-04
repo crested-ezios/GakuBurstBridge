@@ -292,6 +292,106 @@ static void TestProfile() {
     CHECK(!profile::VerifyCaller(reinterpret_cast<uintptr_t>(bytes+profile::Variants[0].returned),reinterpret_cast<HMODULE>(bytes),target));
     CHECK(RtlDeleteFunctionTable(functions)); CHECK(VirtualFree(bytes,0,MEM_RELEASE));
 }
+static void TestSwingDiscovery() {
+    using namespace gbb;
+    constexpr uint32_t imageSize = 0x4000, unwind = 0x3000, slot = 0x3020;
+    constexpr uint32_t swing = 0x1100, quartz = 0x1400, wrapper = 0x1500, duplicate = 0x1700;
+    constexpr uint32_t deltaCall = swing + 0x64;
+    constexpr int32_t swingOffset = 0xf0, timeOffset = 0x238;
+    auto* bytes = static_cast<unsigned char*>(VirtualAlloc(nullptr, imageSize, MEM_RESERVE|MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    CHECK(bytes);
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(bytes);
+    dos->e_magic = IMAGE_DOS_SIGNATURE; dos->e_lfanew = 0x80;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(bytes + dos->e_lfanew);
+    nt->Signature = IMAGE_NT_SIGNATURE;
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt->FileHeader.NumberOfSections = 2;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt->OptionalHeader.SizeOfImage = imageSize;
+    nt->OptionalHeader.SizeOfHeaders = 0x400;
+    auto* sections = IMAGE_FIRST_SECTION(nt);
+    sections[0].VirtualAddress = 0x1000; sections[0].Misc.VirtualSize = 0x1000;
+    sections[0].Characteristics = IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE;
+    sections[1].VirtualAddress = 0x3000; sections[1].Misc.VirtualSize = 0x1000;
+    sections[1].Characteristics = IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+
+    bytes[unwind] = 1;
+    RUNTIME_FUNCTION functions[] = {
+        {swing, swing + 0x200, unwind}, {quartz, quartz + 0x50, unwind},
+        {wrapper, wrapper + 0x100, unwind}, {duplicate, duplicate + 0x100, unwind}
+    };
+    const auto base = reinterpret_cast<DWORD64>(bytes);
+    CHECK(RtlAddFunctionTable(functions, static_cast<DWORD>(std::size(functions)), base));
+    const auto module = reinterpret_cast<HMODULE>(bytes);
+    const auto delta = reinterpret_cast<void*>(&gbb::Delta);
+    std::memcpy(bytes + slot, &delta, sizeof(delta));
+    auto copy = [&](uint32_t at, std::initializer_list<unsigned char> op) {
+        std::memcpy(bytes + at, op.begin(), op.size());
+    };
+    auto relativeTarget = [&](uint32_t returned, uint32_t target) {
+        const int32_t displacement = static_cast<int32_t>(target) - static_cast<int32_t>(returned);
+        std::memcpy(bytes + returned - 4, &displacement, sizeof(displacement));
+    };
+    auto writeWrapper = [&](uint32_t entry, const profile::QuartzVariant& form) {
+        const auto quartzArgs = entry + 0x30;
+        std::memcpy(bytes + quartzArgs, form.quartzArgs, form.quartzArgsSize);
+        bytes[quartzArgs + form.quartzArgsSize] = 0xe8;
+        relativeTarget(quartzArgs + form.quartzArgsSize + 5, quartz);
+        const auto swingArgs = entry + 0x68;
+        std::memcpy(bytes + swingArgs, form.swingArgs, form.swingArgsSize);
+        std::memcpy(bytes + swingArgs + 3, &swingOffset, sizeof(swingOffset));
+        bytes[swingArgs + form.swingArgsSize] = 0xe8;
+        const auto returned = swingArgs + form.swingArgsSize + 5;
+        relativeTarget(returned, swing);
+        return returned;
+    };
+
+    for (unsigned cpu = 0; cpu < 2; ++cpu) {
+        const auto& form = profile::QuartzVariants[cpu];
+        std::memset(bytes + 0x1000, 0x90, 0x1000);
+        std::memcpy(bytes + swing, profile::Entry, sizeof(profile::Entry));
+        bytes[swing + 11] = 0x58; // A different stack reservation.
+        std::memcpy(bytes + quartz, form.prefix, 12);
+        const auto wrapperReturn = writeWrapper(wrapper, form);
+        copy(swing + 0x20, {0x48, 0x89, 0xcf}); // mov rdi, rcx
+        copy(deltaCall, {0xff, 0x15});
+        relativeTarget(deltaCall + 6, slot);
+        const auto load = swing + 0x40;
+        const auto add = deltaCall + 6;
+        const auto store = add + 0x20;
+        if (cpu == 0) {
+            copy(load, {0xf3, 0x0f, 0x10, 0xb7}); // movss xmm6, [rdi+clock]
+            copy(add, {0xf3, 0x0f, 0x58, 0xc6}); // addss xmm0, xmm6
+            copy(store, {0xf3, 0x0f, 0x11, 0x87}); // movss [rdi+clock], xmm0
+        } else {
+            copy(load, {0xc5, 0xfa, 0x10, 0xb7}); // vmovss xmm6, [rdi+clock]
+            copy(add, {0xc5, 0xca, 0x58, 0xc0}); // vaddss xmm0, xmm6, xmm0
+            copy(store, {0xc5, 0xfa, 0x11, 0x87}); // vmovss [rdi+clock], xmm0
+        }
+        std::memcpy(bytes + load + 4, &timeOffset, sizeof(timeOffset));
+        std::memcpy(bytes + store + 4, &timeOffset, sizeof(timeOffset));
+        const auto found = profile::ScanSwing(module, swingOffset, timeOffset);
+        CHECK(found.count == 1);
+        const auto& candidate = found.values[0];
+        CHECK(candidate.entry == swing && candidate.wrapperReturn == wrapperReturn && candidate.deltaSlot == slot);
+        CHECK(profile::ObservedDelta(module, candidate, base + deltaCall + 6, delta));
+        CHECK(!profile::ObservedDelta(module, candidate, base + deltaCall + 7, delta));
+        CHECK(!profile::ObservedDelta(module, candidate, base + deltaCall + 6, bytes));
+        CHECK(!profile::ScanSwing(module, swingOffset, profile::SwingTime).count);
+        CHECK(!profile::ScanSwing(module, profile::Swing, timeOffset).count);
+
+        bytes[add + 2] ^= 1;
+        CHECK(!profile::ScanSwing(module, swingOffset, timeOffset).count);
+        bytes[add + 2] ^= 1;
+        sections[1].Characteristics |= IMAGE_SCN_MEM_EXECUTE;
+        CHECK(!profile::ScanSwing(module, swingOffset, timeOffset).count);
+        sections[1].Characteristics &= ~IMAGE_SCN_MEM_EXECUTE;
+        writeWrapper(duplicate, form);
+        CHECK(!profile::ScanSwing(module, swingOffset, timeOffset).count);
+    }
+    CHECK(RtlDeleteFunctionTable(functions)); CHECK(VirtualFree(bytes, 0, MEM_RELEASE));
+}
 static void TestSceneForceReaderProfile() {
     using namespace gbb;
     auto* bytes=static_cast<unsigned char*>(VirtualAlloc(nullptr,0x1000,MEM_RESERVE|MEM_COMMIT,PAGE_EXECUTE_READWRITE));
@@ -319,7 +419,7 @@ static void TestSceneForceReaderProfile() {
     CHECK(RtlDeleteFunctionTable(&function)); CHECK(VirtualFree(bytes,0,MEM_RELEASE));
 }
 int main() {
-    gbb::BridgeTestAccess::Run(); TestProfile(); TestSceneForceReaderProfile();
+    gbb::BridgeTestAccess::Run(); TestProfile(); TestSwingDiscovery(); TestSceneForceReaderProfile();
     std::puts("Core tests: stream/write gates, scoped scene-force bounds, SSE/AVX PE/unwind guards and any-thread shutdown passed.");
     return 0;
 }
