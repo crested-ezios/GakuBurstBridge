@@ -1,7 +1,7 @@
 {
   "schema": "gakuloader-plugin/1",
   "id": "gaku.burst-bridge",
-  "kind": "plugin",
+  "kind": "component",
   "systemPlugin": false,
   "name": "GakuBurstBridge",
   "summary": "Optional Windows x64 native Burst Swing physics companion library loaded on demand by GakuMotion.",
@@ -11,9 +11,9 @@
     "ja": "GakuMotion がオンデマンドで読み込むオプションの Windows x64 ネイティブ Burst Swing 物理コンパニオンライブラリ。"
   },
   "authors": [
-    "GakuBurstBridge Contributors",
     "crested-ezios"
   ],
+  "maintainers": [],
   "license": "MIT",
   "categories": [
     "physics",
