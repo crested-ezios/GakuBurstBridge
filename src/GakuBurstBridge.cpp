@@ -767,6 +767,54 @@ class Bridge {
         next.sleeveDiagnostics = (frame.flags & GBB_FRAME_SLEEVE_DIAGNOSTICS) != 0;
         return true;
     }
+    int ResetBoundSwing(void* actor, void* animator) {
+        if (!initialized_ || !swingTarget_ || !meta_.runtimeInvoke || !meta_.methodClass ||
+            !meta_.methodReturnType || !meta_.methodFlags || !meta_.methodIsGeneric) return GBB_E_UNAVAILABLE;
+        if (fault_.load(std::memory_order_acquire)) return GBB_E_FAULT;
+        Snapshot old;
+        { std::lock_guard<std::mutex> lock(mutex_); old = current_; }
+        if (!old.inject || old.actor != actor || old.animator != animator) return GBB_E_BINDING;
+
+        // DMM 2026-11-08 dump, CampusActorController.ResetModel. Confirm
+        // its own animation extension points at the same rig as the job route.
+        constexpr const char* assembly = "campus-submodule.Runtime.dll";
+        constexpr const char* ns = "Campus.Common";
+        auto* actorClass = meta_.Class(assembly, ns, "CampusActorController");
+        auto* extensionClass = meta_.Class(assembly, ns, "CampusActorAnimation");
+        if (!actorClass || !extensionClass) return GBB_E_UNAVAILABLE;
+        const auto* reset = meta_.methodFind(actorClass, "ResetModel", 0);
+        auto* extensionField = meta_.Field(actorClass, "_actorAnimation", 0x12);
+        auto* rigField = meta_.Field(extensionClass, "_actorAnimationRig", 0x12);
+        uint32_t implementationFlags{};
+        if (!reset || !extensionField || !rigField || meta_.methodClass(reset) != actorClass ||
+            (meta_.methodFlags(reset, &implementationFlags) & 0x10) || meta_.methodIsGeneric(reset) ||
+            !profile::Executable(reset->pointer)) return GBB_E_UNAVAILABLE;
+        const auto* resultType = meta_.methodReturnType(reset);
+        if (!resultType || meta_.typeCode(const_cast<void*>(resultType)) != 0x01) return GBB_E_UNAVAILABLE;
+        if (meta_.objectClass(actor) != actorClass) return GBB_E_BINDING;
+        void* extension{};
+        meta_.fieldRead(actor, extensionField, &extension);
+        if (!extension || meta_.objectClass(extension) != extensionClass) return GBB_E_BINDING;
+        void* rig{};
+        meta_.fieldRead(extension, rigField, &rig);
+        Snapshot live;
+        if (!rig || rig != old.rig || !ReadRigIdentity(actor, animator, live) || live.rig != rig ||
+            live.hair != old.hair || live.arm != old.arm) return GBB_E_BINDING;
+
+        // The caller owns the quiescent graph boundary. Release the snapshot
+        // lock before invoking Unity and invalidate any earlier worker copy.
+        Cancel(false);
+        if (!Observing()) return GBB_E_SHUTDOWN;
+        void* exception{};
+        meta_.runtimeInvoke(reset, actor, nullptr, &exception);
+        if (exception) {
+            CallbackFault(0);
+            State(GBB_STATE_FAULTED, GBB_E_FAULT, "Native Swing reset raised a managed exception");
+            return GBB_E_FAULT;
+        }
+        State(GBB_STATE_READY, GBB_OK, "Native Swing reset completed; waiting for a fresh pose");
+        return GBB_OK;
+    }
     bool ReadProbeRotation(Handle& handle, void* stream, GbbQuaternion& result) {
         __try { readRotation_(&handle,stream,&result); return ValidQuat(result); }
         __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
@@ -1176,6 +1224,13 @@ public:
         if (!MainThread(false)) return GBB_E_THREAD;
         if (stopped_.load(std::memory_order_acquire)) return GBB_E_SHUTDOWN;
         auto* runtime=Context(token); return runtime ? runtime->Clear(flags) : GBB_E_CONTEXT;
+    }
+    int ResetActorSwing(GbbContext token, void* actor, void* animator) {
+        if (!MainThread(false)) return GBB_E_THREAD;
+        if (stopped_.load(std::memory_order_acquire)) return GBB_E_SHUTDOWN;
+        if (!actor || !animator) return GBB_E_ARGUMENT;
+        auto* target = token ? Context(token) : this;
+        return target ? target->ResetBoundSwing(actor, animator) : GBB_E_CONTEXT;
     }
     int ContextStatus(GbbContext token,GbbStatus* out) {
         // Read-only callers may race a main-thread destroy/recreate. Keep token
@@ -1707,6 +1762,17 @@ int GBB_CALL ContextPerf(GbbContext token,GbbPerf* out) {
 } // namespace gbb
 
 extern "C" GBB_EXPORT uint32_t GBB_CALL GakuBurstBridge_SupportsSceneForceFilter() { return 1; }
+
+extern "C" GBB_EXPORT int32_t GBB_CALL GakuBurstBridge_ResetActorSwing(GbbContext context, void* actor, void* animator) {
+    __try {
+        const auto reset = [=] { return gbb::instance.ResetActorSwing(context, actor, animator); };
+        return context ? gbb::ContextBoundary(context, reset) : gbb::CppBoundary(reset);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        if (context) gbb::instance.ContextBoundaryFault(context);
+        else gbb::instance.BoundaryFault();
+        return GBB_E_FAULT;
+    }
+}
 
 extern "C" GBB_EXPORT int32_t GBB_CALL GakuBurstBridge_GetApi(uint32_t version, void* raw) {
     __try {
