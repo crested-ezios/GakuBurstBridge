@@ -1,7 +1,7 @@
 {
   "schema": "gakuloader-plugin/1",
   "id": "gaku.burst-bridge",
-  "kind": "plugin",
+  "kind": "component",
   "systemPlugin": false,
   "name": "GakuBurstBridge",
   "summary": "Optional Windows x64 native Burst Swing physics companion library loaded on demand by GakuMotion.",
