@@ -55,6 +55,14 @@ GakuMotion 在需要原生物理时，从宿主提供的 `pluginsRoot/GakuBurstB
 
 输入来自上一轮已完成的主线程输出，因此当前方案通常有一帧延迟。读取回同一 local quaternion 能证明该次读写对应，不能单独证明整个 stream 世界空间与最终画面完全相同。世界 Head / Hips 诊断用于调查，常规发布关闭，避免额外读写开销。
 
+## 显式重置 Swing
+
+宿主可选解析 `GakuBurstBridge_ResetActorSwing(context, actor, animator)`。v2 传零，v3 传活跃上下文 token。Unity 主线程可以在 seek 或 teleport 时调用，调用时目标图的上次求值必须已经结束，下次求值尚未开始。应在本次操作的 `clear`、销毁或重新提交前调用。Bridge 要求现有注入绑定有效，并核对角色、Animator、动画扩展、rig 及两组 NativeArray 指纹。
+
+重置调用游戏的 `CampusActorController.ResetModel`，使用当前服装的动态骨骼初态和预热设置，保留风的累计时间。旧注入姿态会在调用原生重置前取消，宿主须在下次求值前提交新姿态。过期 token、换装后的旧绑定或缺失的运行时元数据会返回错误，宿主可沿用原有的清理和回退路径。普通 `clear`、抓帧清理和销毁只取消 Bridge 输入。
+
+行为依据为 DMM 2026-11-08 dump 的 `CampusActorController.ResetModel`、`CampusActorAnimationRig.ResetDynamicBone` 与 `ResetBreastBone`。宿主主动接入后才会触发该调用。
+
 ## BeforeQuartz 同源输入实验（默认关闭）
 
 ABI v2 结构大小不变；`GbbFrame.flags` 新增显式 `GBB_FRAME_BEFORE_QUARTZ=4` 与独立 `GBB_FRAME_SLEEVE_DIAGNOSTICS=8`，默认均不设置。flag 4 在已验证的真实 Quartz 入口前写入 MMD local Transform 姿态，并在同一 job 的 Swing 前再次使用该副本；不保留跨回调 stream 指针，不手动重跑阶段。配对检查 caller、Actor 双指纹、job、线程、generation、时效与消费顺序；首个完整配对前返回 pending，2 秒未配对则要求 fallback。切换 flag、Actor、绑定或实验时间线边界使旧配对失效。
