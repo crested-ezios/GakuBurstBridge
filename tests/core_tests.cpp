@@ -387,8 +387,28 @@ static void TestSwingDiscovery() {
         sections[1].Characteristics |= IMAGE_SCN_MEM_EXECUTE;
         CHECK(!profile::ScanSwing(module, swingOffset, timeOffset).count);
         sections[1].Characteristics &= ~IMAGE_SCN_MEM_EXECUTE;
-        writeWrapper(duplicate, form);
-        CHECK(!profile::ScanSwing(module, swingOffset, timeOffset).count);
+        if (cpu == 1) {
+            const auto duplicateReturn = writeWrapper(duplicate, form);
+            const auto shared = profile::ScanSwing(module, swingOffset, timeOffset);
+            CHECK(shared.count == 2);
+            CHECK(shared.values[0].wrapperReturn == wrapperReturn && shared.values[1].wrapperReturn == duplicateReturn);
+            for (unsigned i = 0; i < shared.count; ++i) {
+                const auto& site = shared.values[i];
+                CHECK(site.entry == swing && site.deltaReturn == deltaCall + 6 && site.deltaSlot == slot);
+                CHECK(profile::ObservedDelta(module, site, base + deltaCall + 6, delta));
+            }
+            CHECK(!profile::VerifyCaller(base + deltaCall + 6, module, delta));
+            CHECK(shared.AllowsWrapper(swing, base, base + wrapperReturn));
+            CHECK(shared.AllowsWrapper(swing, base, base + duplicateReturn));
+            CHECK(!shared.AllowsWrapper(swing, base, base + duplicateReturn + 1));
+            CHECK(!shared.AllowsWrapper(swing + 1, base, base + duplicateReturn));
+
+            auto conflicts = shared;
+            CHECK(!conflicts.Add(shared.values[1]));
+            CHECK(!conflicts.Add({swing, deltaCall + 7, slot, duplicateReturn + 1}));
+            CHECK(!conflicts.Add({swing, deltaCall + 6, slot + 8, duplicateReturn + 1}));
+            CHECK(!conflicts.Add({swing + 1, deltaCall + 6, slot, duplicateReturn + 1}));
+        }
     }
     CHECK(RtlDeleteFunctionTable(functions)); CHECK(VirtualFree(bytes, 0, MEM_RELEASE));
 }

@@ -143,11 +143,23 @@ struct SwingCandidates {
     std::array<SwingCandidate, 8> values{};
     unsigned count{};
     bool Add(SwingCandidate candidate) {
-        for (unsigned i = 0; i < count; ++i)
-            if (values[i].entry == candidate.entry || values[i].deltaReturn == candidate.deltaReturn) return false;
+        for (unsigned i = 0; i < count; ++i) {
+            const auto& existing = values[i];
+            if (existing.wrapperReturn == candidate.wrapperReturn) return false;
+            const bool sameEntry = existing.entry == candidate.entry;
+            if (sameEntry != (existing.deltaReturn == candidate.deltaReturn)) return false;
+            if (sameEntry && existing.deltaSlot != candidate.deltaSlot) return false;
+        }
         if (count == values.size()) return false;
         values[count++] = candidate;
         return true;
+    }
+    bool AllowsWrapper(uint32_t entry, uintptr_t base, uintptr_t caller) const {
+        for (unsigned i = 0; i < count; ++i) {
+            const auto& candidate = values[i];
+            if (candidate.entry == entry && base + candidate.wrapperReturn == caller) return true;
+        }
+        return false;
     }
 };
 

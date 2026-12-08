@@ -208,7 +208,7 @@ class Bridge {
     profile::SwingCandidates swingCandidates_{};
     std::atomic<bool> discoveryArmed_{};
     std::atomic<uintptr_t> actualCaller_{};
-    std::atomic<uintptr_t> swingWrapperReturn_{};
+    std::atomic<uint32_t> discoveredSwingEntry_{};
     std::atomic<const char*> activeProfile_{profile::Name};
     std::atomic<bool> observing_{true}, fault_{false}, stopped_{false};
     std::atomic<uint64_t> generation_{1};
@@ -572,7 +572,7 @@ class Bridge {
             return fail();
         }
         if (candidate.entry)
-            swingWrapperReturn_.store(reinterpret_cast<uintptr_t>(burst_) + candidate.wrapperReturn, std::memory_order_release);
+            discoveredSwingEntry_.store(candidate.entry, std::memory_order_release);
         if (MH_EnableHook(target) != MH_OK) {
             MH_RemoveHook(target); originalSwing_ = nullptr;
             return fail();
@@ -621,7 +621,7 @@ class Bridge {
         if (stopped_.load(std::memory_order_acquire) || !swingTarget_ ||
             std::strcmp(sceneForceStatus_.load(std::memory_order_relaxed), "scene_force_filter_uninitialized")) return;
         const auto status = [this](const char* detail) { sceneForceStatus_.store(detail, std::memory_order_release); };
-        if (swingWrapperReturn_.load(std::memory_order_acquire)) { status("scene_force_reader_profile_unverified"); return; }
+        if (discoveredSwingEntry_.load(std::memory_order_acquire)) { status("scene_force_reader_profile_unverified"); return; }
         const auto* variant = profile::VerifySwingPropertyReader(burst_, reinterpret_cast<uintptr_t>(swingTarget_));
         if (!variant) { status("scene_force_reader_profile_unverified"); return; }
         void* data = meta_.Class("ActorAnimation.Runtime.dll", "ActorAnimation", "ActorAnimationManagePropertyData");
@@ -665,7 +665,7 @@ class Bridge {
             experimentReady_.store(true,std::memory_order_release); return true;
         }
         // This optional gate cannot disable the proven Swing-only OFF path.
-        if (swingWrapperReturn_.load(std::memory_order_acquire)) return false;
+        if (discoveredSwingEntry_.load(std::memory_order_acquire)) return false;
         quartzVariant_ = profile::VerifyQuartz(burst_,reinterpret_cast<uintptr_t>(swingTarget_));
         if (!quartzVariant_) return false;
         if (!quartzTarget_) {
@@ -1099,8 +1099,9 @@ class Bridge {
     static void SwingDetour(void* swing, void* stream) {
         auto* self = self_;
         const auto caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
-        const auto expectedCaller = self->swingWrapperReturn_.load(std::memory_order_acquire);
-        if (!self->Observing() || (expectedCaller && expectedCaller != caller)) {
+        const auto discoveredEntry = self->discoveredSwingEntry_.load(std::memory_order_acquire);
+        if (!self->Observing() || (discoveredEntry && !self->swingCandidates_.AllowsWrapper(
+                discoveredEntry, reinterpret_cast<uintptr_t>(self->burst_), caller))) {
             self->RunSwing(swing, stream, {}); return;
         }
         void* job=reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(swing)-self->jobLayout_.swing);
