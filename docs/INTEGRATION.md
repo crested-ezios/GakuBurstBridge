@@ -14,7 +14,7 @@ v3 基于动态 `std::deque` 容器管理非零 `GbbContext`，支持按需动�
 
 本轮离线三上下文测试覆盖真实模拟 Publish、实际 job 路由、同 worker 的 A/B Quartz 配对交错、单演员故障/清理、token 失效与全局退出。尚无当前客户端三人场景的加载、原生 job 或视觉验收；三人指纹唯一性及发型/服装呈现仍须实机验证。
 
-本文以 `include/GakuBurstBridge.h` 中的 v2 与 v3 接口为依据。`src/NativeProfile.hpp` 是运行时支持门禁的权威实现；`profiles/supported-build-20261008.json` 是只读工具的参考记录，修改后者不会修改 DLL。
+本文以 `include/GakuBurstBridge.h` 中的 v2 与 v3 接口为依据。运行时入口验证由 `src/SwingDiscovery.hpp` 和 `src/NativeProfile.hpp` 实现。`profiles/supported-build-20261008.json` 供离线工具读取。
 
 ## 所有权与线程
 
@@ -54,6 +54,14 @@ GakuMotion 在需要原生物理时，从宿主提供的 `pluginsRoot/GakuBurstB
 原生库同时匹配 job 中 hair 和 arm 两个 NativeArray 数据指针来识别目标 Actor；“发现某个 Swing 流”“Binder 地址一样”“角色看起来是同一人”都不足以代替双重身份验证。快照的年龄上限、generation、有限 quaternion 和可解析 handle 是每次实际写入的条件。
 
 输入来自上一轮已完成的主线程输出，因此当前方案通常有一帧延迟。读取回同一 local quaternion 能证明该次读写对应，不能单独证明整个 stream 世界空间与最终画面完全相同。世界 Head / Hips 诊断用于调查，常规发布关闭，避免额外读写开销。
+
+## 实验性 Swing 入口发现
+
+Bridge 从当前 IL2CPP 元数据读取 Campus job 的 hair、arm、Swing 与 `_time` 偏移，并检查内联类型、NativeArray 数据指针位置和字段范围。主线程扫描已加载的 Burst PE 可执行节，核对 unwind 函数、Quartz 和 Swing 的调用参数，以及 Swing 读写 `_time` 的指令。工作线程经过候选的 `GetDeltaTime` 调用且 RIP 相对槽仍指向已解析的游戏 icall 后，主线程才安装钩子。自动发现的钩子逐次核对 Swing 的 wrapper 返回地址。
+
+固定参考匹配时继续使用 `gakumas-burst-20261008-windows-x64`。自动发现成功时，`GbbStatus.profile` 为 `gakumas-burst-structural-windows-x64`，trace 中的 `swing_discovery` 记录候选数量和元数据偏移。结构路径只接入 Swing。依赖 Bridge 自动 PreQuartz 的宿主应确认所选 profile 后再将它视为含 Quartz 的原生物理。显式请求 BeforeQuartz 或袖口诊断会被拒绝，场景外力过滤也不会启用。
+
+离线读取 2026-12-09 本机客户端的 Burst 文件（SHA-256 前缀 `92268ff3`），按固定参考的字段偏移扫描时匹配到一个 SSE 和两个 AVX wrapper。两个 AVX wrapper 共用 Swing 入口及 `GetDeltaTime` 返回地址，现有去歧义逻辑会丢弃整个候选集。该文件的固定 SSE/AVX 入口字节、unwind 范围和间接调用槽通过磁盘校验。当前结果仅覆盖磁盘上的 PE 数据，实机 slot、job 路由和视觉效果待验收。
 
 ## BeforeQuartz 同源输入实验（默认关闭）
 
