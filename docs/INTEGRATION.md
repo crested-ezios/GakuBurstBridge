@@ -76,9 +76,9 @@ ABI v2 结构大小不变；`GbbFrame.flags` 新增显式 `GBB_FRAME_BEFORE_QUAR
 
 ## Swing 场景外力过滤
 
-宿主可以通过可选导出 `GakuBurstBridge_SupportsSceneForceFilter()` 识别支持该功能的 DLL，再随注入包设置 `GBB_FRAME_NO_SCENE_FORCES=16`。v2/v3 结构布局维持兼容。Bridge 独立核验当前 Burst 读取器的指令、调用点、unwind 边界和 IL2CPP 字段布局。通过后，仅为当前已注入的角色清空该次 Swing 调用的场景外力输出，原生碰撞、骨链限制和求解器照常运行。旧客户端可以继续不设置该标志。
+可选导出 `GakuBurstBridge_SupportsSceneForceFilter()` 表示 DLL 接受随注入包提交的 `GBB_FRAME_NO_SCENE_FORCES=16` 请求。v2/v3 结构布局维持兼容。Bridge 选定 Swing 入口后，独立核验当前 Burst 读取器的指令、调用点、unwind 边界和 IL2CPP 字段布局。通过后，仅为当前已注入的角色清空该次 Swing 调用的场景外力输出，原生碰撞、骨链限制和求解器照常运行。旧客户端可以继续不设置该标志。
 
-`GbbStatus.detail` 的 `scene_force_filter_armed` 表示钩子已就绪。`scene_forces_filtered` 表示该上下文的当前 generation 已实际过滤一次场景外力。校验失败时保留原生 Swing，并在同一字段报告失败阶段。
+`GbbStatus.detail` 的 `scene_force_filter_armed` 表示钩子已就绪。`scene_forces_filtered` 表示该上下文的当前 generation 已实际过滤一次场景外力。结构路径保留 Swing 注入与游戏原有外力，报告 `scene_force_reader_profile_unverified`。验收外力过滤时应使用有有效外力的参照场景，分别核对各演员的 profile、generation、写入计数与原力记录。
 
 需要对照动画姿态与外力时，在接管期间连续调用两次 `dump_traces`。第一次成功写盘后启动最多 7 秒的采样，第二次导出已采样的数据并复位。每个已发布场景力过滤的上下文最多保留 512 条，超出数记入 `dropped`。样本按演员、generation 和源帧记录头部与髋部局部旋转、髋部注入目标位置、原始 17 项场景外力和该次过滤结果。读不到原始外力时 `raw_forces` 为 `null`。姿态的 `after_injection` 指原生 Swing 求解前的场内姿态。
 
