@@ -61,7 +61,9 @@ Bridge 从当前 IL2CPP 元数据读取 Campus job 的 hair、arm、Swing 与 `_
 
 固定参考匹配时继续使用 `gakumas-burst-20261008-windows-x64`。自动发现成功时，`GbbStatus.profile` 为 `gakumas-burst-structural-windows-x64`，trace 中的 `swing_discovery` 记录候选数量和元数据偏移。结构路径只接入 Swing。依赖 Bridge 自动 PreQuartz 的宿主应确认所选 profile 后再将它视为含 Quartz 的原生物理。显式请求 BeforeQuartz 或袖口诊断会被拒绝，场景外力过滤也不会启用。
 
-离线读取 2026-12-09 本机客户端的 Burst 文件（SHA-256 前缀 `92268ff3`），按固定参考的字段偏移扫描时匹配到一个 SSE 和两个 AVX wrapper。两个 AVX wrapper 共用 Swing 入口及 `GetDeltaTime` 返回地址，现有去歧义逻辑会丢弃整个候选集。该文件的固定 SSE/AVX 入口字节、unwind 范围和间接调用槽通过磁盘校验。当前结果仅覆盖磁盘上的 PE 数据，实机 slot、job 路由和视觉效果待验收。
+离线读取本机客户端的 Burst 文件（SHA-256 前缀 `92268ff3`），按固定参考的字段偏移扫描时可保留一个 SSE 和两个 AVX wrapper。两个 AVX wrapper 共用 Swing 入口、`GetDeltaTime` 返回地址和调用槽。Swing detour 只接受已选入口对应的已验证 wrapper。三项记录发生冲突时，扫描会放弃候选集。
+
+该文件的固定 SSE/AVX 入口字节、unwind 范围和间接调用槽也通过磁盘校验，正常构建会优先尝试固定路径。验收结构路径可以用独立测试 DLL 在 Bridge 内模拟固定 profile 不匹配，保留同一 PE 和其余校验。这样的测试可覆盖当前 PE 的结构分支。新版客户端的 ABI、实机 slot、job 路由和视觉兼容性需要各自的证据。
 
 ## BeforeQuartz 同源输入实验（默认关闭）
 
