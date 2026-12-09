@@ -63,6 +63,8 @@ GakuMotion 在需要原生物理时，从宿主提供的 `pluginsRoot/GakuBurstB
 
 行为依据为 DMM 2026-11-08 dump 的 `CampusActorController.ResetModel`、`CampusActorAnimationRig.ResetDynamicBone` 与 `ResetBreastBone`。宿主主动接入后才会触发该调用。
 
+接入前需在目标摄影场景确认同一角色图的作业完成点，以及该点和下一次调度之间可供主线程执行重置的区间。正常 Live 中对齐的 Evaluate 与 Swing 样本只覆盖其观测窗口。定位回执、站位探针和换装后的 token 或 generation 更新用于核对操作时点和绑定身份。换装使旧绑定过期，后续的重置请求须使用已重新绑定并提交姿态的当前角色信息。
+
 ## BeforeQuartz 同源输入实验（默认关闭）
 
 ABI v2 结构大小不变；`GbbFrame.flags` 新增显式 `GBB_FRAME_BEFORE_QUARTZ=4` 与独立 `GBB_FRAME_SLEEVE_DIAGNOSTICS=8`，默认均不设置。flag 4 在已验证的真实 Quartz 入口前写入 MMD local Transform 姿态，并在同一 job 的 Swing 前再次使用该副本；不保留跨回调 stream 指针，不手动重跑阶段。配对检查 caller、Actor 双指纹、job、线程、generation、时效与消费顺序；首个完整配对前返回 pending，2 秒未配对则要求 fallback。切换 flag、Actor、绑定或实验时间线边界使旧配对失效。
