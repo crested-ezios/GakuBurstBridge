@@ -1,3 +1,5 @@
+**简体中文** | [English](COMPATIBILITY.en.md) | [日本語](COMPATIBILITY.ja.md)
+
 # 版本与组件关系
 
 | 项目 | 当前关系 |

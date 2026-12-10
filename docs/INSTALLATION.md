@@ -1,3 +1,5 @@
+**简体中文** | [English](INSTALLATION.en.md) | [日本語](INSTALLATION.ja.md)
+
 # 安装、升级与卸载
 
 Bridge 只在使用实验性原生物理时需要。GakuMotion 默认优先尝试原生后端；缺少 Bridge 或原生后端未就绪时会使用内建弹簧物理。普通动作播放无需本库，预编译版本也无需 Python 或编译工具。

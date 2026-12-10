@@ -1,5 +1,7 @@
 # GakuBurstBridge
 
+**简体中文** | [English](README.en.md) | [日本語](README.ja.md)
+
 [安装与卸载指南](docs/INSTALLATION.md) · [使用排障](docs/TROUBLESHOOTING.md) · [版本兼容说明](docs/COMPATIBILITY.md)
 
 ## 这是什么
