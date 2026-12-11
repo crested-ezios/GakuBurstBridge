@@ -12,6 +12,11 @@ struct Il2CppAccess {
     void* (*classType)(void*){};
     void* (*typeObject)(void*){};
     const MethodInfo* (*methodFind)(void*, const char*, int){};
+    void* (*methodClass)(const MethodInfo*){};
+    const void* (*methodReturnType)(const MethodInfo*){};
+    uint32_t (*methodFlags)(const MethodInfo*, uint32_t*){};
+    bool (*methodIsGeneric)(const MethodInfo*){};
+    void* (*runtimeInvoke)(const MethodInfo*, void*, void**, void**){};
     void* (*fieldFind)(void*, const char*){};
     void* (*fieldType)(void*){};
     int (*typeCode)(void*){};
@@ -52,6 +57,11 @@ struct Il2CppAccess {
         GBB_IMPORT(valueSize, "il2cpp_class_value_size");
         GBB_IMPORT(icall, "il2cpp_resolve_icall");
 #undef GBB_IMPORT
+        methodClass = reinterpret_cast<decltype(methodClass)>(GetProcAddress(module, "il2cpp_method_get_class"));
+        methodReturnType = reinterpret_cast<decltype(methodReturnType)>(GetProcAddress(module, "il2cpp_method_get_return_type"));
+        methodFlags = reinterpret_cast<decltype(methodFlags)>(GetProcAddress(module, "il2cpp_method_get_flags"));
+        methodIsGeneric = reinterpret_cast<decltype(methodIsGeneric)>(GetProcAddress(module, "il2cpp_method_is_generic"));
+        runtimeInvoke = reinterpret_cast<decltype(runtimeInvoke)>(GetProcAddress(module, "il2cpp_runtime_invoke"));
         classFields = reinterpret_cast<decltype(classFields)>(GetProcAddress(module, "il2cpp_class_get_fields"));
         fieldName = reinterpret_cast<decltype(fieldName)>(GetProcAddress(module, "il2cpp_field_get_name"));
         typeName = reinterpret_cast<decltype(typeName)>(GetProcAddress(module, "il2cpp_type_get_name"));
