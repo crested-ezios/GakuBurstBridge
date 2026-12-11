@@ -283,7 +283,9 @@ icall / bind 接口同样核对：
 
 ## 11. 修改 profile 的审查顺序
 
-保持 `src/NativeProfile.hpp` 为运行时唯一权威；JSON 只读参考与 SOP 表格同步更新。
+先查看 `GbbStatus.profile` 和 trace 的 `swing_discovery`。扫描仅接受现有汇编特征和经过验证的 stream ABI。多个 wrapper 可以共用同一组 Swing 入口、`GetDeltaTime` 返回地址和槽位。若 wrapper 地址重复、入口和返回地址的映射冲突或共用入口的槽位不同，扫描会放弃候选集。
+
+`src/NativeProfile.hpp` 保存固定参考，`src/SwingDiscovery.hpp` 实现结构扫描。审查变更时应核对 SSE/AVX 形态、运行时元数据和实际调用证据。固定参考变化时同步更新 JSON 和 SOP 表格。
 
 一份完整变更应包含：新客户端文件 hash、meta / value size / offset 实测、SSE / AVX unwind 与代码片段、GetDeltaTime slot 的真实 callee 证明、参数传递证明、类型 / Actor 身份验证、observe-only 日志、短 MMD 实机记录、已测和未测变体、fallback 失效路径测试。
 
