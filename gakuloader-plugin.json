@@ -10,6 +10,12 @@
     "zh-Hans": "由 GakuMotion 按需加载的可选 Windows x64 原生 Burst Swing 物理伴生库。",
     "ja": "GakuMotion がオンデマンドで読み込むオプションの Windows x64 ネイティブ Burst Swing 物理コンパニオンライブラリ。"
   },
+  "localizedReadmes": {
+    "zh-CN": "README.md",
+    "en": "README.en.md",
+    "ja": "README.ja.md",
+    "default": "README.md"
+  },
   "authors": [
     "crested-ezios"
   ],

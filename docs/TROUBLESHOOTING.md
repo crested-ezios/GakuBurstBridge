@@ -1,3 +1,5 @@
+**简体中文** | [English](TROUBLESHOOTING.en.md) | [日本語](TROUBLESHOOTING.ja.md)
+
 # 使用排障
 
 | 现象 | 先检查 |
