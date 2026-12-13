@@ -260,6 +260,41 @@ struct BridgeTestAccess {
         CHECK(abiReport.find("\"fields_truncated\":true")!=std::string::npos);
         CHECK(racing.state_==GBB_STATE_SHUTDOWN && racing.failedInitialization_ && !racing.initialized_);
         selfReset();
+        StructuralQuartzGate();
+    }
+    // Structural Quartz picks the wrapper observed for a bound actor job and
+    // refuses before the first observation or after two different wrappers.
+    static void StructuralQuartzGate() {
+        Bridge q(false);
+        auto* image=static_cast<unsigned char*>(VirtualAlloc(nullptr,0x1000,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
+        CHECK(image);
+        q.burst_=reinterpret_cast<HMODULE>(image);
+        const auto base=reinterpret_cast<uintptr_t>(image);
+        q.swingCandidates_.values[0]={0x100,0x140,0x800,0x220,0x200,0x260,0,0,0};
+        q.swingCandidates_.values[1]={0x100,0x140,0x800,0x320,0x300,0x360,0x400,0x480,0x310,1};
+        q.swingCandidates_.count=2;
+        CHECK(!q.QuartzPending());
+        q.discoveredSwingEntry_=0x100;
+        CHECK(q.QuartzPending() && !q.EnableQuartzExperiment());
+        CHECK(!std::strcmp(q.quartzStatus_.load(),"quartz_awaiting_swing_wrapper") && !q.quartzVariant_);
+        q.ObserveWrapper(base+0x220);
+        CHECK(!q.QuartzPending() && !q.EnableQuartzExperiment());
+        CHECK(!std::strcmp(q.quartzStatus_.load(),"quartz_wrapper_unverified") && !q.quartzVariant_);
+        q.ObserveWrapper(base+0x220);
+        CHECK(q.observedWrapper_.load()==base+0x220);
+        q.ObserveWrapper(base+0x320);
+        CHECK(q.observedWrapper_.load()==Bridge::AmbiguousWrapper && !q.EnableQuartzExperiment());
+        CHECK(!std::strcmp(q.quartzStatus_.load(),"quartz_wrapper_ambiguous") && !q.quartzVariant_);
+        q.ObserveWrapper(base+0x320);
+        CHECK(q.observedWrapper_.load()==Bridge::AmbiguousWrapper);
+        const auto* site=q.swingCandidates_.Wrapper(0x100,base,base+0x320);
+        CHECK(site && !q.swingCandidates_.Wrapper(0x101,base,base+0x320));
+        const auto derived=profile::DeriveQuartz(*site);
+        CHECK(derived.swing==0x100 && derived.wrapper==0x300 && derived.wrapperEnd==0x360 && derived.quartz==0x400 &&
+              derived.quartzEnd==0x480 && derived.quartzReturn==0x310 && derived.swingReturn==0x320);
+        CHECK(!std::memcmp(derived.quartzArgs,profile::QuartzVariants[1].quartzArgs,sizeof(derived.quartzArgs)));
+        CHECK(VirtualFree(image,0,MEM_RELEASE));
+        selfReset();
     }
     static void selfReset() { Bridge::self_=&instance; }
 };
@@ -375,6 +410,9 @@ static void TestSwingDiscovery() {
         CHECK(found.count == 1);
         const auto& candidate = found.values[0];
         CHECK(candidate.entry == swing && candidate.wrapperReturn == wrapperReturn && candidate.deltaSlot == slot);
+        CHECK(candidate.wrapper == wrapper && candidate.wrapperEnd == wrapper + 0x100 && candidate.form == cpu);
+        CHECK(candidate.quartz == quartz && candidate.quartzEnd == quartz + 0x50 &&
+              candidate.quartzReturn == wrapper + 0x30 + form.quartzArgsSize + 5);
         CHECK(profile::ObservedDelta(module, candidate, base + deltaCall + 6, delta));
         CHECK(!profile::ObservedDelta(module, candidate, base + deltaCall + 7, delta));
         CHECK(!profile::ObservedDelta(module, candidate, base + deltaCall + 6, bytes));
@@ -438,8 +476,75 @@ static void TestSceneForceReaderProfile() {
     ++v.end; CHECK(!profile::MatchesSwingPropertyReader(base,0x1000,v));
     CHECK(RtlDeleteFunctionTable(&function)); CHECK(VirtualFree(bytes,0,MEM_RELEASE));
 }
+// A synthetic Swing body calls (table, output, stream) and a reader that
+// saves the output, writes globalForce and the trailing count, and returns it.
+static void TestPropertyReaderDiscovery() {
+    using namespace gbb;
+    constexpr uint32_t swing = 0x1100, deltaReturn = swing + 0x40, reader = 0x1400, other = 0x1600, unwind = 0x3000;
+    auto* bytes = static_cast<unsigned char*>(VirtualAlloc(nullptr, 0x4000, MEM_RESERVE|MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    CHECK(bytes);
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(bytes);
+    dos->e_magic = IMAGE_DOS_SIGNATURE; dos->e_lfanew = 0x80;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(bytes + dos->e_lfanew);
+    nt->Signature = IMAGE_NT_SIGNATURE; nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt->FileHeader.NumberOfSections = 1; nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC; nt->OptionalHeader.SizeOfImage = 0x4000;
+    nt->OptionalHeader.SizeOfHeaders = 0x400;
+    auto* section = IMAGE_FIRST_SECTION(nt);
+    section->VirtualAddress = 0x1000; section->Misc.VirtualSize = 0x1000;
+    section->Characteristics = IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE;
+    bytes[unwind] = 1;
+    RUNTIME_FUNCTION functions[] = {{swing, swing + 0x200, unwind}, {reader, reader + 0x100, unwind}, {other, other + 0x100, unwind}};
+    const auto base = reinterpret_cast<DWORD64>(bytes);
+    CHECK(RtlAddFunctionTable(functions, static_cast<DWORD>(std::size(functions)), base));
+    const auto module = reinterpret_cast<HMODULE>(bytes);
+    auto copy = [&](uint32_t at, std::initializer_list<unsigned char> op) { std::memcpy(bytes + at, op.begin(), op.size()); };
+    auto call = [&](uint32_t at, uint32_t target, bool avx) {
+        copy(at, {0x48,0x8d,0x4d,0xb8, 0x48,0x8d,0x95,0x8c,0,0,0, 0x4c,0x8d,0x85,0xe0,1,0,0}); // lea rcx/rdx/r8, [rbp+...]
+        uint32_t next = at + 18;
+        if (avx) { copy(next, {0xc5,0xf8,0x77}); next += 3; }
+        bytes[next] = 0xe8;
+        const int32_t displacement = static_cast<int32_t>(target) - static_cast<int32_t>(next + 5);
+        std::memcpy(bytes + next + 1, &displacement, sizeof(displacement));
+        return next + 5;
+    };
+    auto body = [&](uint32_t at, bool avx) {
+        std::memset(bytes + at, 0x90, 0x100);
+        copy(at + 0x10, {0x48,0x89,0xd6}); // mov rsi, rdx
+        if (avx) copy(at + 0x40, {0xc5,0xfa,0x11,0x46,0x20}); // vmovss [rsi+0x20], xmm0
+        else copy(at + 0x40, {0xf3,0x0f,0x11,0x46,0x20}); // movss [rsi+0x20], xmm0
+        copy(at + 0x60, {0x89,0x46,0x64, 0x48,0x89,0xf0}); // mov [rsi+0x64], eax; mov rax, rsi
+        bytes[at + 0x80] = 0xc3;
+    };
+    for (int avx = 0; avx < 2; ++avx) {
+        std::memset(bytes + 0x1000, 0x90, 0x1000);
+        body(reader, avx); body(other, avx);
+        bytes[other + 0x62] = 0x60; // Writes a different trailing field.
+        const profile::SwingCandidate site{swing, deltaReturn, 0, 0};
+        const auto returned = call(swing + 0x80, reader, avx);
+        const auto found = profile::FindPropertyReader(module, site, profile::SwingPropertiesSize, profile::SwingSceneForceOffset);
+        CHECK(found.reader == reader && found.end == reader + 0x100 && found.callReturn == returned);
+        CHECK(!profile::FindPropertyReader(module, site, profile::SwingPropertiesSize + 4, profile::SwingSceneForceOffset).reader);
+        CHECK(!profile::FindPropertyReader(module, site, profile::SwingPropertiesSize, profile::SwingSceneForceOffset + 4).reader);
+        CHECK(!profile::FindPropertyReader(module, {swing, returned, 0, 0}, profile::SwingPropertiesSize, profile::SwingSceneForceOffset).reader);
+        bytes[reader + 0x12] = 0xd0; // mov rax, rdx: output not kept in a saved register.
+        CHECK(!profile::FindPropertyReader(module, site, profile::SwingPropertiesSize, profile::SwingSceneForceOffset).reader);
+        bytes[reader + 0x12] = 0xd6;
+        bytes[reader + 0x65] = 0xd8; // Returns a different register.
+        CHECK(!profile::FindPropertyReader(module, site, profile::SwingPropertiesSize, profile::SwingSceneForceOffset).reader);
+        bytes[reader + 0x65] = 0xf0;
+        bytes[swing + 0x80 + 13] = 0x05; // r8 becomes RIP-relative.
+        CHECK(!profile::FindPropertyReader(module, site, profile::SwingPropertiesSize, profile::SwingSceneForceOffset).reader);
+        bytes[swing + 0x80 + 13] = 0x85;
+        call(swing + 0x100, other, avx); // A non-matching helper does not compete.
+        CHECK(profile::FindPropertyReader(module, site, profile::SwingPropertiesSize, profile::SwingSceneForceOffset).reader == reader);
+        call(swing + 0x140, reader, avx); // Two matching calls are ambiguous.
+        CHECK(!profile::FindPropertyReader(module, site, profile::SwingPropertiesSize, profile::SwingSceneForceOffset).reader);
+    }
+    CHECK(RtlDeleteFunctionTable(functions)); CHECK(VirtualFree(bytes, 0, MEM_RELEASE));
+}
 int main() {
-    gbb::BridgeTestAccess::Run(); TestProfile(); TestSwingDiscovery(); TestSceneForceReaderProfile();
+    gbb::BridgeTestAccess::Run(); TestProfile(); TestSwingDiscovery(); TestSceneForceReaderProfile(); TestPropertyReaderDiscovery();
     std::puts("Core tests: stream/write gates, scoped scene-force bounds, SSE/AVX PE/unwind guards and any-thread shutdown passed.");
     return 0;
 }

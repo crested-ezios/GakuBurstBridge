@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param([switch]$RunTests, [string]$OutputDirectory = '')
+param([switch]$RunTests, [string]$OutputDirectory = '', [string]$BurstImage = '')
 $ErrorActionPreference = 'Stop'
 $gbbRoot = $PSScriptRoot
 $gbbMinHookFiles = @('include\MinHook.h', 'src\hook.c', 'src\buffer.c', 'src\trampoline.c', 'src\hde\hde64.c')
@@ -68,6 +68,13 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Multi-context test compilation failed.' }
         & $gbbMultiTest
         if ($LASTEXITCODE -ne 0) { throw 'Multi-context tests failed.' }
+        if ($BurstImage) {
+            $gbbImageTest = Join-Path $gbbBuild 'burst_image_tests.exe'
+            & cl.exe @gbbCommon /std:c++20 /EHsc (Join-Path $gbbRoot 'tests\burst_image_tests.cpp') "-Fo$gbbObj/" "-Fe$gbbImageTest"
+            if ($LASTEXITCODE -ne 0) { throw 'Burst image test compilation failed.' }
+            & $gbbImageTest ([IO.Path]::GetFullPath($BurstImage))
+            if ($LASTEXITCODE -ne 0) { throw 'Burst image tests failed.' }
+        }
     }
     Get-FileHash -LiteralPath $gbbDll -Algorithm SHA256
     Write-Host 'Build complete. Deployment is explicit; this script does not modify the game.'
