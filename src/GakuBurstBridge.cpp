@@ -192,6 +192,13 @@ class Bridge {
     SwingFn originalQuartz_{};
     void* quartzTarget_{};
     const profile::QuartzVariant* quartzVariant_{};
+    profile::QuartzVariant derivedQuartz_{}; // Root only; quartzVariant_ may point here.
+    static constexpr uintptr_t AmbiguousWrapper = ~uintptr_t{};
+    std::atomic<uintptr_t> observedWrapper_{}; // Root only: Swing wrapper seen for a bound actor job.
+    std::atomic<const char*> quartzStatus_{"quartz_not_requested"};
+    std::atomic<const char*> quartzProfile_{"none"};
+    std::atomic<const char*> forceReaderProfile_{"none"};
+    profile::PropertyReaderSite forceReaderSite_{};
     std::atomic<bool> experimentReady_{};
     bool quartzAutoAttempted_{};
     std::atomic<uint64_t> quartzPasses_{}, quartzInjected_{}, pairedPasses_{};
@@ -621,9 +628,6 @@ class Bridge {
         if (stopped_.load(std::memory_order_acquire) || !swingTarget_ ||
             std::strcmp(sceneForceStatus_.load(std::memory_order_relaxed), "scene_force_filter_uninitialized")) return;
         const auto status = [this](const char* detail) { sceneForceStatus_.store(detail, std::memory_order_release); };
-        if (discoveredSwingEntry_.load(std::memory_order_acquire)) { status("scene_force_reader_profile_unverified"); return; }
-        const auto* variant = profile::VerifySwingPropertyReader(burst_, reinterpret_cast<uintptr_t>(swingTarget_));
-        if (!variant) { status("scene_force_reader_profile_unverified"); return; }
         void* data = meta_.Class("ActorAnimation.Runtime.dll", "ActorAnimation", "ActorAnimationManagePropertyData");
         uint32_t align{};
         if (!data || meta_.valueSize(data, &align) != profile::SwingPropertiesSize ||
@@ -641,9 +645,20 @@ class Bridge {
                 return;
             }
         }
+        profile::PropertyReaderSite site{};
+        const char* readerProfile = "fixed";
+        if (const auto entry = discoveredSwingEntry_.load(std::memory_order_acquire)) {
+            // Derive the reader from the hooked Swing entry; the output layout was verified above.
+            const auto* swing = swingCandidates_.ForEntry(entry);
+            if (swing) site = profile::FindPropertyReader(burst_, *swing, profile::SwingPropertiesSize, profile::SwingSceneForceOffset);
+            readerProfile = "structural";
+        } else if (const auto* variant = profile::VerifySwingPropertyReader(burst_, reinterpret_cast<uintptr_t>(swingTarget_))) {
+            site = {variant->reader, variant->end, variant->callReturn};
+        }
+        if (!site.reader) { status("scene_force_reader_profile_unverified"); return; }
         const auto base = reinterpret_cast<uintptr_t>(burst_);
-        void* reader = reinterpret_cast<void*>(base + variant->reader);
-        propertyReaderReturn_ = base + variant->callReturn;
+        void* reader = reinterpret_cast<void*>(base + site.reader);
+        propertyReaderReturn_ = base + site.callReturn;
         if (MH_CreateHook(reader, reinterpret_cast<void*>(&PropertyReaderDetour),
                          reinterpret_cast<void**>(&originalPropertyReader_)) != MH_OK) {
             status("scene_force_reader_hook_create_failed");
@@ -655,6 +670,8 @@ class Bridge {
             status("scene_force_reader_hook_enable_failed");
             return;
         }
+        forceReaderSite_ = site;
+        forceReaderProfile_.store(readerProfile, std::memory_order_release);
         status("scene_force_filter_armed");
     }
     bool EnableQuartzExperiment() {
@@ -665,18 +682,48 @@ class Bridge {
             experimentReady_.store(true,std::memory_order_release); return true;
         }
         // This optional gate cannot disable the proven Swing-only OFF path.
-        if (discoveredSwingEntry_.load(std::memory_order_acquire)) return false;
-        quartzVariant_ = profile::VerifyQuartz(burst_,reinterpret_cast<uintptr_t>(swingTarget_));
-        if (!quartzVariant_) return false;
+        if (const auto entry = discoveredSwingEntry_.load(std::memory_order_acquire)) {
+            // Two job types can share one Swing entry. Use the Quartz call of
+            // the wrapper that actually ran Swing for a bound actor job.
+            const auto observed = observedWrapper_.load(std::memory_order_acquire);
+            if (!observed) { quartzStatus_.store("quartz_awaiting_swing_wrapper", std::memory_order_release); return false; }
+            const auto* site = observed == AmbiguousWrapper ? nullptr :
+                swingCandidates_.Wrapper(entry, reinterpret_cast<uintptr_t>(burst_), observed);
+            if (!site || !site->quartz || !site->quartzReturn) {
+                quartzStatus_.store(observed == AmbiguousWrapper ? "quartz_wrapper_ambiguous" : "quartz_wrapper_unverified",
+                                    std::memory_order_release);
+                return false;
+            }
+            derivedQuartz_ = profile::DeriveQuartz(*site);
+            quartzVariant_ = &derivedQuartz_;
+            quartzProfile_.store("structural", std::memory_order_release);
+        } else {
+            quartzVariant_ = profile::VerifyQuartz(burst_,reinterpret_cast<uintptr_t>(swingTarget_));
+            if (!quartzVariant_) { quartzStatus_.store("quartz_fixed_profile_unverified", std::memory_order_release); return false; }
+            quartzProfile_.store("fixed", std::memory_order_release);
+        }
         if (!quartzTarget_) {
             quartzTarget_ = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(burst_) + quartzVariant_->quartz);
             if (MH_CreateHook(quartzTarget_,reinterpret_cast<void*>(&QuartzDetour),reinterpret_cast<void**>(&originalQuartz_)) != MH_OK) {
                 quartzTarget_=nullptr; return false;
             }
         }
-        if (MH_EnableHook(quartzTarget_) != MH_OK) return false;
+        if (MH_EnableHook(quartzTarget_) != MH_OK) { quartzStatus_.store("quartz_hook_enable_failed", std::memory_order_release); return false; }
+        quartzStatus_.store("quartz_armed", std::memory_order_release);
         experimentReady_.store(true,std::memory_order_release);
         return true;
+    }
+    // Structural Quartz waits for the first Swing call of a bound actor job.
+    bool QuartzPending() const {
+        const auto* root = owner_ ? owner_ : this;
+        return root->discoveredSwingEntry_.load(std::memory_order_acquire) &&
+               !root->observedWrapper_.load(std::memory_order_acquire);
+    }
+    void ObserveWrapper(uintptr_t caller) {
+        uintptr_t seen = observedWrapper_.load(std::memory_order_relaxed);
+        if (seen == caller || seen == AmbiguousWrapper) return;
+        if (!seen && observedWrapper_.compare_exchange_strong(seen, caller, std::memory_order_acq_rel)) return;
+        if (seen != caller) observedWrapper_.store(AmbiguousWrapper, std::memory_order_release);
     }
     static bool BindGuarded(BindFn fn, void* animator, void* transform, Handle* handle, const void* info) {
         __try { fn(animator, transform, handle, info); return handle->version && handle->index >= 0; }
@@ -945,7 +992,7 @@ class Bridge {
         }
         if (quartzAutoAttempted_ || stopped_.load(std::memory_order_acquire) || !swingTarget_) return;
         quartzAutoAttempted_ = true;
-        EnableQuartzExperiment();
+        if (!EnableQuartzExperiment() && QuartzPending()) quartzAutoAttempted_ = false;
     }
     bool PreQuartzSync(void* job, void* stream, uintptr_t caller, uint64_t admittedGeneration = 0) {
         if (!experimentReady_.load(std::memory_order_acquire) || !Observing() ||
@@ -1107,6 +1154,7 @@ class Bridge {
         void* job=reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(swing)-self->jobLayout_.swing);
         uint64_t admittedGeneration{};
         auto* target=self->RouteJob(job,&admittedGeneration);
+        if (discoveredEntry && target) self->ObserveWrapper(caller);
         uint64_t filterGeneration{};
         std::optional<SwingProbePose> probePose;
         if (target && target->swingForceCaptureRequested_.load(std::memory_order_acquire)) probePose.emplace();
@@ -1261,7 +1309,10 @@ public:
         if (next.noSceneForces) InstallSceneForceFilter();
         if (inject && !next.beforeQuartz && !next.sleeveDiagnostics) TryAutoEnableQuartz();
         if (next.beforeQuartz || next.sleeveDiagnostics) {
-            if (!EnableQuartzExperiment()) return Reject(GBB_E_UNAVAILABLE,"BeforeQuartz experiment rejected: verified entry unavailable; OFF path remains available");
+            if (!EnableQuartzExperiment()) {
+                if (QuartzPending()) return GBB_PENDING;
+                return Reject(GBB_E_UNAVAILABLE,"BeforeQuartz experiment rejected: verified entry unavailable; OFF path remains available");
+            }
             if (next.sleeveDiagnostics && !SleeveProbe().Install(meta_,burst_,quartzVariant_))
                 return Reject(GBB_E_UNAVAILABLE,"Sleeve muscle diagnostics rejected: actual reader entry unavailable; diagnostic OFF remains available");
         }
@@ -1511,17 +1562,26 @@ public:
         { std::lock_guard<std::mutex> lock(mutex_); traces = traces_; source = current_; state = state_; result = result_; }
         std::string json;
         json.reserve(12000);
-        char buffer[1024];
+        char buffer[2048];
         std::snprintf(buffer, sizeof(buffer),
             "{\n  \"schema_version\": 1,\n  \"api_version\": %u,\n  \"profile\": \"%s\",\n"
             "  \"burst_image_base\": \"0x%llx\",\n  \"burst_image_size\": \"0x%x\",\n"
             "  \"swing_discovery\": {\"verified_metadata\": %s, \"candidates\": %u, "
             "\"hair_offset\": %d, \"arm_offset\": %d, \"swing_offset\": %d, \"clock_offset\": %d},\n"
+            "  \"quartz_discovery\": {\"profile\": \"%s\", \"status\": \"%s\", \"wrapper_rva\": \"0x%x\", "
+            "\"quartz_rva\": \"0x%x\", \"quartz_return_rva\": \"0x%x\", \"swing_return_rva\": \"0x%x\"},\n"
+            "  \"force_reader_discovery\": {\"profile\": \"%s\", \"status\": \"%s\", \"reader_rva\": \"0x%x\", "
+            "\"call_return_rva\": \"0x%x\"},\n"
             "  \"state\": %u,\n  \"last_result\": %d,\n  \"trace_capacity\": 32,\n"
             "  \"dropped_traces\": %llu,\n  \"delta_probe_calls\": %llu,\n  \"traces\": [",
             GBB_API_VERSION, activeProfile_.load(std::memory_order_acquire), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(burst_)),
             burstSize_, discoveredLayoutVerified_ ? "true" : "false", swingCandidates_.count,
             jobLayout_.hair, jobLayout_.arm, jobLayout_.swing, jobLayout_.time,
+            quartzProfile_.load(std::memory_order_acquire), quartzStatus_.load(std::memory_order_acquire),
+            quartzVariant_ ? quartzVariant_->wrapper : 0u, quartzVariant_ ? quartzVariant_->quartz : 0u,
+            quartzVariant_ ? quartzVariant_->quartzReturn : 0u, quartzVariant_ ? quartzVariant_->swingReturn : 0u,
+            forceReaderProfile_.load(std::memory_order_acquire), sceneForceStatus_.load(std::memory_order_acquire),
+            forceReaderSite_.reader, forceReaderSite_.callReturn,
             state, result, static_cast<unsigned long long>(droppedTraces_.load()),
             static_cast<unsigned long long>(probeCalls_.load()));
         json += buffer;
