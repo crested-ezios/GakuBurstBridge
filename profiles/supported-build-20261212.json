@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "id": "gakumas-burst-20261212-windows-x64",
+  "status": "measured-reference-not-an-auto-update-manifest",
+  "burst_sha256": "2C7808F1292D1E7D571F5BA51A2A7FE5C103FDFF311A3FF914C9F65B553A5011",
+  "delta_slot_rva": "0x16a5e0",
+  "variants": [
+    {"name": "sse", "entry_rva": "0x2d3d0", "end_rva": "0x2e168", "delta_call_rva": "0x2d4ee", "delta_return_rva": "0x2d4f4", "campus_wrapper_rva": "0x6faa0", "entry_prefix": "55 41 57 41 56 56 57 53 48 81 ec 38 03 00 00"},
+    {"name": "avx", "entry_rva": "0xd9d80", "end_rva": "0xda893", "delta_call_rva": "0xd9e62", "delta_return_rva": "0xd9e68", "campus_wrapper_rva": "0x11aca0", "entry_prefix": "55 41 57 41 56 56 57 53 48 81 ec 38 03 00 00"}
+  ],
+  "abi": {
+    "architecture": "Windows AMD64",
+    "pointer_size": 8,
+    "boxed_header_size": 16,
+    "stream_value_size": 56,
+    "handle_value_size": 12,
+    "stream_fields_unboxed": {"m_AnimatorBindingsVersion": 0, "constant": 8, "input": 16, "output": 24, "workspace": 32, "inputStreamAccessor": 40, "animationHandleBinder": 48},
+    "handle_fields_unboxed": {"m_AnimatorBindingsVersion": 0, "handleIndex": 4, "skeletonIndex": 8},
+    "job_fields_unboxed": {"_quartzDriverHairJobBones": 80, "_quartzDriverHumanoidArmJobBones": 144, "_swingJobSkeleton": 240},
+    "swing_fields_unboxed": {"_time": 556}
+  },
+  "runtime_verification_required": ["IL2CPP value sizes and every accessed field offset", "Win64 Swing ABI: RCX=swing, RDX=real AnimationStream pointer", "Unwind entry and code bytes in executable module memory", "Indirect call slot resolves to the original GetDeltaTime icall entry", "Actor identity from two independently matched NativeArray data pointers", "Source age, generation, finite pose and resolvable handles", "Original Swing is called once even when injection is skipped"]
+}
