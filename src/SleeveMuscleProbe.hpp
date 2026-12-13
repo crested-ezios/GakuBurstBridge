@@ -11,7 +11,7 @@
 #include <vector>
 #include <intrin.h>
 #include "Il2CppAccess.hpp"
-#include "QuartzProfile.hpp"
+#include "SwingDiscovery.hpp"
 #include "MinHook.h"
 
 namespace gbb {
@@ -45,7 +45,9 @@ class SleeveMuscleProbe {
     static constexpr size_t Capacity = 8192;
     Reader original_{}; void* target_{}; HMODULE burst_{};
     const char* gate_{"not requested"};
-    const Site* site_{};
+    Site site_{};
+    uint32_t slot_{Slot};
+    const char* siteProfile_{"none"};
     std::atomic<bool> installed_{};
     std::atomic<uint64_t> passes_{}, rejected_{}, failures_{};
     std::mutex mutex_;
@@ -63,6 +65,7 @@ class SleeveMuscleProbe {
         } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
     }
     bool VerifySite(const Site& site, void* target) const noexcept {
+        if (site.returned != Sites[0].returned && site.returned != Sites[1].returned) return false;
         __try {
             const auto base = reinterpret_cast<uintptr_t>(burst_);
             if (site.end > profile::ImageSize(burst_) || !profile::ExactFunction(base,site.begin,site.end)) return false;
@@ -81,12 +84,12 @@ class SleeveMuscleProbe {
         } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
     }
     bool Caller(uintptr_t returned) const noexcept {
-        if (!site_ || returned != reinterpret_cast<uintptr_t>(burst_)+site_->returned) return false;
+        if (!site_.returned || returned != reinterpret_cast<uintptr_t>(burst_)+site_.returned) return false;
         // The entry may be detoured elsewhere, but the measured natural call
         // site and unwind range must still identify the exact Sleeve body.
         __try {
             const auto base = reinterpret_cast<uintptr_t>(burst_);
-            return profile::ExactFunction(base,site_->begin,site_->end);
+            return profile::ExactFunction(base,site_.begin,site_.end);
         } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
     }
     void Record(void* human, void* muscle, float value, uintptr_t caller) noexcept {
@@ -121,7 +124,6 @@ public:
         gate_="module, variant or singleton unavailable";
         if (!burst || !variant || (self_ && self_!=this)) return false;
         burst_=burst;
-        site_=variant->swing==profile::Variants[1].begin ? &Sites[1] : &Sites[0];
         auto* human=meta.Class("UnityEngine.AnimationModule.dll","UnityEngine.Animations","AnimationHumanStream");
         auto* muscle=meta.Class("UnityEngine.AnimationModule.dll","UnityEngine.Animations","MuscleHandle");
         auto* sleeve=meta.Class("ActorAnimation.Runtime.dll","ActorAnimation","ActorAnimationQuartzDriverHumanoidSleeveJobBone");
@@ -134,7 +136,17 @@ public:
         gate_="actual reader icall unavailable";
         if (!profile::Executable(target_)) return false;
         gate_="Sleeve natural caller, unwind, argument bytes or slot rejected";
-        if (!VerifySite(*site_,target_)) return false;
+        // Prefer the measured site for the verified Quartz form; otherwise
+        // derive it from the Quartz call tree of the current image.
+        const Site& fixed=variant->swing==profile::Variants[1].begin ? Sites[1] : Sites[0];
+        if (variant->swing==profile::Variants[0].begin || variant->swing==profile::Variants[1].begin) {
+            if (VerifySite(fixed,target_)) { site_=fixed; slot_=Slot; siteProfile_="fixed"; }
+        }
+        if (!site_.returned) {
+            const auto found=profile::FindSleeveReaderSite(burst,*variant,target_,0x28);
+            if (!found.returned) return false;
+            site_={found.begin,found.end,found.returned}; slot_=found.slot; siteProfile_="structural";
+        }
         // Allocate only on the main thread during explicit diagnostic setup.
         // Worker detours never allocate, and inert Bridge instances stay small.
         if (!samples_) samples_.reset(new(std::nothrow) std::array<Sample,Capacity>{});
@@ -168,11 +180,11 @@ public:
             for (size_t n=0;n<count;++n) copy.push_back((*samples_)[(captured-count+n)%Capacity]);
         }
         char row[1200];
-        std::snprintf(row,sizeof(row),",\n  \"sleeve_muscle_probe\":{\"installed\":%s,\"gate\":\"%s\",\"capacity\":%zu,\"captured\":%llu,\"overwritten\":%llu,\"passes\":%llu,\"other_reader_calls\":%llu,\"failures\":%llu,\"slot_rva\":\"0x1584b0\",\"semantics\":\"actual InternalGetMuscle_Injected return; natural reader called once\",\"samples\":[",
+        std::snprintf(row,sizeof(row),",\n  \"sleeve_muscle_probe\":{\"installed\":%s,\"gate\":\"%s\",\"capacity\":%zu,\"captured\":%llu,\"overwritten\":%llu,\"passes\":%llu,\"other_reader_calls\":%llu,\"failures\":%llu,\"site_profile\":\"%s\",\"site_rva\":\"0x%x\",\"call_return_rva\":\"0x%x\",\"slot_rva\":\"0x%x\",\"semantics\":\"actual InternalGetMuscle_Injected return; natural reader called once\",\"samples\":[",
             Installed()?"true":"false",gate_,Capacity,static_cast<unsigned long long>(captured),
             static_cast<unsigned long long>(captured>Capacity?captured-Capacity:0),
             static_cast<unsigned long long>(passes_.load()),static_cast<unsigned long long>(rejected_.load()),
-            static_cast<unsigned long long>(failures_.load())); json+=row;
+            static_cast<unsigned long long>(failures_.load()),siteProfile_,site_.begin,site_.returned,slot_); json+=row;
         bool first=true;
         for (const auto& s:copy) {
             std::snprintf(row,sizeof(row),"%s{\"sequence\":%llu,\"pass\":%llu,\"qpc\":%llu,\"source_qpc\":%llu,\"generation\":%llu,\"actor\":\"0x%llx\",\"job\":\"0x%llx\",\"animation_stream\":\"0x%llx\",\"human_stream\":\"0x%llx\",\"caller_rva\":\"0x%llx\",\"source_frame\":%d,\"clip_time\":%.9g,\"experiment_on\":%s,\"ordinal\":%u,\"thread\":%u,\"human_part_dof\":%d,\"dof\":%d,\"value\":%.9g}",

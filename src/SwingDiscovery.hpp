@@ -394,4 +394,118 @@ inline PropertyReaderSite FindPropertyReader(HMODULE module, const SwingCandidat
         return site;
     } __except(EXCEPTION_EXECUTE_HANDLER) { return {}; }
 }
+
+// Sleeve diagnostics: the natural AnimationHumanStream.GetMuscle call that
+// reads ActorAnimationQuartzDriverHumanoidSleeveJobBone.forearmTwistMuscleHandle.
+struct SleeveSite { uint32_t begin{}, end{}, returned{}, slot{}; };
+
+// lea r64, [rbp+disp]; returns the length, register and displacement.
+inline unsigned FrameLea(const unsigned char* p, unsigned& reg, int32_t& disp) {
+    if ((p[0] & 0xfb) != 0x48 || p[1] != 0x8d || (p[2] & 7) != 5) return 0;
+    reg = ((p[2] >> 3) & 7u) | ((p[0] & 4u) << 1);
+    const unsigned mod = p[2] >> 6;
+    if (mod == 1) { disp = static_cast<signed char>(p[3]); return 4; }
+    if (mod == 2) { std::memcpy(&disp, p + 3, sizeof(disp)); return 7; }
+    return 0;
+}
+// mov [rbp+disp], r64
+inline unsigned FrameStore(const unsigned char* p, unsigned& reg, int32_t& disp) {
+    if ((p[0] & 0xfb) != 0x48 || p[1] != 0x89 || (p[2] & 7) != 5) return 0;
+    reg = ((p[2] >> 3) & 7u) | ((p[0] & 4u) << 1);
+    const unsigned mod = p[2] >> 6;
+    if (mod == 1) { disp = static_cast<signed char>(p[3]); return 4; }
+    if (mod == 2) { std::memcpy(&disp, p + 3, sizeof(disp)); return 7; }
+    return 0;
+}
+// mov r64, [base+offset] without SIB; returns the length when offset matches.
+inline unsigned FieldLoad(const unsigned char* p, int offset, unsigned& reg) {
+    if ((p[0] & 0xfa) != 0x48 || p[1] != 0x8b || (p[2] & 7) == 4) return 0;
+    reg = ((p[2] >> 3) & 7u) | ((p[0] & 4u) << 1);
+    const unsigned mod = p[2] >> 6;
+    int32_t disp{};
+    if (mod == 1) disp = static_cast<signed char>(p[3]);
+    else if (mod == 2) std::memcpy(&disp, p + 3, sizeof(disp));
+    else return 0;
+    return disp == offset ? (mod == 1 ? 4 : 7) : 0;
+}
+
+// handle = bone.field; copy it to a frame slot; pass (&humanStream, &slot).
+inline bool MuscleArguments(const BurstImage& image, uint32_t call, uint32_t floor, int handleOffset) {
+    for (unsigned second : {4u, 7u}) for (unsigned first : {4u, 7u}) {
+        if (call < floor + second + first + 8) continue;
+        const uint32_t b = call - second, a = b - first;
+        unsigned ra{}, rb{}; int32_t da{}, db{};
+        if (FrameLea(image.At(a), ra, da) != first || FrameLea(image.At(b), rb, db) != second) continue;
+        if (!((ra == 1 && rb == 2) || (ra == 2 && rb == 1))) continue;
+        const int32_t muscle = ra == 2 ? da : db;
+        for (unsigned stored : {4u, 7u}) {
+            unsigned value{}; int32_t slot{};
+            if (FrameStore(image.At(a - stored), value, slot) != stored || slot != muscle) continue;
+            for (unsigned loaded : {4u, 7u}) {
+                unsigned target{};
+                if (a - stored - loaded >= floor && FieldLoad(image.At(a - stored - loaded), handleOffset, target) == loaded &&
+                    target == value) return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Starting from the verified Quartz entry, follow direct calls two levels
+// deep (Quartz -> driver -> Sleeve body) and accept the one indirect call
+// whose RIP-relative slot holds the resolved GetMuscle icall and whose
+// argument is the metadata-verified forearm twist handle.
+inline SleeveSite FindSleeveReaderSite(HMODULE module, const QuartzVariant& quartz, const void* reader, int handleOffset) {
+    __try {
+        BurstImage image;
+        if (!image.Load(module) || !reader || handleOffset < 0) return {};
+        const auto* root = image.Function(quartz.quartz);
+        if (!root || root->BeginAddress != quartz.quartz || root->EndAddress != quartz.quartzEnd) return {};
+        std::array<uint32_t, 512> functions{};
+        unsigned count = 0, expanded = 0;
+        uint64_t scanned = 0;
+        constexpr uint64_t budget = 32ull * 1024 * 1024;
+        auto add = [&](uint32_t target) {
+            for (unsigned i = 0; i < count; ++i) if (functions[i] == target) return true;
+            if (count == functions.size()) return false;
+            functions[count++] = target;
+            return true;
+        };
+        auto calls = [&](uint32_t begin, uint32_t end) {
+            if ((scanned += end - begin) > budget) return false;
+            for (uint32_t at = begin; at + 5 <= end; ++at) {
+                if (*image.At(at) != 0xe8) continue;
+                const auto target = image.RelativeTarget(at + 5);
+                const auto* fn = target ? image.Function(target) : nullptr;
+                if (fn && fn->BeginAddress == target && target != begin && !add(target)) return false;
+            }
+            return true;
+        };
+        if (!calls(quartz.quartz, quartz.quartzEnd)) return {};
+        const unsigned first = count;
+        for (; expanded < first; ++expanded) {
+            const auto* fn = image.Function(functions[expanded]);
+            if (!calls(fn->BeginAddress, fn->EndAddress)) return {};
+        }
+        SleeveSite site{};
+        for (unsigned i = 0; i < count; ++i) {
+            const auto* fn = image.Function(functions[i]);
+            const uint32_t begin = fn->BeginAddress, end = fn->EndAddress;
+            if ((scanned += end - begin) > budget) return {};
+            for (uint32_t at = begin; at + 6 <= end; ++at) {
+                const auto* p = image.At(at);
+                if (p[0] != 0xff || p[1] != 0x15) continue;
+                const uint32_t returned = at + 6;
+                const uint32_t slot = image.RelativeTarget(returned);
+                if (!slot || slot % alignof(void*) || !image.Contains(slot, sizeof(void*), false)) continue;
+                const void* callee{};
+                std::memcpy(&callee, image.At(slot), sizeof(callee));
+                if (callee != reader || !MuscleArguments(image, at, begin, handleOffset)) continue;
+                if (site.returned && site.returned != returned) return {};
+                site = {begin, end, returned, slot};
+            }
+        }
+        return site;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return {}; }
+}
 } // namespace gbb::profile

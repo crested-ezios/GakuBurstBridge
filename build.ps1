@@ -70,7 +70,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Multi-context tests failed.' }
         if ($BurstImage) {
             $gbbImageTest = Join-Path $gbbBuild 'burst_image_tests.exe'
-            & cl.exe @gbbCommon /std:c++20 /EHsc (Join-Path $gbbRoot 'tests\burst_image_tests.cpp') "-Fo$gbbObj/" "-Fe$gbbImageTest"
+            & cl.exe @gbbCommon /std:c++20 /EHsc /DGBB_TESTING (Join-Path $gbbRoot 'tests\burst_image_tests.cpp') "-Fo$gbbObj/" "-Fe$gbbImageTest"
             if ($LASTEXITCODE -ne 0) { throw 'Burst image test compilation failed.' }
             & $gbbImageTest ([IO.Path]::GetFullPath($BurstImage))
             if ($LASTEXITCODE -ne 0) { throw 'Burst image tests failed.' }
