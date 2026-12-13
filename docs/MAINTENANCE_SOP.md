@@ -285,7 +285,7 @@ icall / bind 接口同样核对：
 
 先查看 `GbbStatus.profile` 和 trace 的 `swing_discovery`。扫描仅接受现有汇编特征和经过验证的 stream ABI。多个 wrapper 可以共用同一组 Swing 入口、`GetDeltaTime` 返回地址和槽位。若 wrapper 地址重复、入口和返回地址的映射冲突或共用入口的槽位不同，扫描会放弃候选集。
 
-`quartz_discovery` 与 `force_reader_discovery` 给出 Quartz 和外力读取器的来源与 RVA。新客户端上先用 `build.ps1 -RunTests -BurstImage <lib_burst_generated.dll>` 离线运行 `tests/burst_image_tests.cpp`，确认结构扫描能找到候选、读取器和 Quartz。在固定参考对应的文件上，结果须与固定表逐项相同。
+`quartz_discovery`、`force_reader_discovery` 和 `sleeve_muscle_probe.site_profile` 给出 Quartz、外力读取器和袖口读取点的来源与 RVA。新客户端上先用 `build.ps1 -RunTests -BurstImage <lib_burst_generated.dll>` 离线运行 `tests/burst_image_tests.cpp`，确认结构扫描能找到候选、读取器、Quartz 和袖口读取点。在固定参考对应的文件上，结果须与固定表逐项相同。
 
 `src/NativeProfile.hpp` 保存固定参考，`src/SwingDiscovery.hpp` 实现结构扫描。审查变更时应核对 SSE/AVX 形态、运行时元数据和实际调用证据。固定参考变化时同步更新 JSON 和 SOP 表格。
 

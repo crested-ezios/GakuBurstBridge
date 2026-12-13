@@ -63,7 +63,7 @@ Bridge 从当前 IL2CPP 元数据读取 Campus job 的 hair、arm、Swing 与 `_
 
 - Quartz：扫描 wrapper 时记录其中唯一一次 Quartz 调用，包括 unwind 范围、参数形态和返回地址。同一个 Swing 入口可能由不同 job 类型的 wrapper 调用，所以 Bridge 等 Swing detour 看到已绑定演员的 job 经过哪个 wrapper，再采用该 wrapper 的 Quartz。尚未观察到时，自动 PreQuartz 下一帧重试，显式 BeforeQuartz 返回 `GBB_PENDING`。同一进程中观察到两个不同 wrapper 时状态为 `quartz_wrapper_ambiguous`，Quartz 保持关闭。
 - 场景外力：先按 IL2CPP 元数据核对输出布局，再在已挂钩的 Swing 入口中，从 `GetDeltaTime` 调用之后寻找以三个 rbp 相对地址为参数的直接调用。目标函数须是 unwind 表中的完整函数：开头把第二个参数保存到非易失寄存器，向输出写入 `globalForce` 与末尾计数，并把该指针作为返回值。恰好一处满足时才挂钩，结构路径不使用整函数指纹。
-- 袖口诊断仍只认固定读取点，新客户端上会报告读取点未验证，不影响注入。
+- 袖口诊断：固定读取点校验失败时，从所选 Quartz 出发沿直接调用向下两层（Quartz、驱动、Sleeve 函数），寻找经 RIP 相对槽调用 `AnimationHumanStream.InternalGetMuscle_Injected` 的位置。该槽须位于数据节，且当前指向已解析的 icall。参数须是把 `forearmTwistMuscleHandle`（元数据核对的 JobBone 偏移）复制到栈上再取址。恰好一处满足时才挂钩。trace 的 `sleeve_muscle_probe` 记录 `site_profile`、函数 RVA、调用返回 RVA 和槽 RVA。
 
 离线读取本机客户端的 Burst 文件（SHA-256 前缀 `92268ff3`），按固定参考的字段偏移扫描时可保留一个 SSE 和两个 AVX wrapper。两个 AVX wrapper 共用 Swing 入口、`GetDeltaTime` 返回地址和调用槽。Swing detour 只接受已选入口对应的已验证 wrapper。三项记录发生冲突时，扫描会放弃候选集。
 
