@@ -15,6 +15,8 @@ int main(int argc, char** argv) {
     using SupportsFilterFn = uint32_t (GBB_CALL*)(void);
     auto supportsFilter = reinterpret_cast<SupportsFilterFn>(GetProcAddress(dll, "GakuBurstBridge_SupportsSceneForceFilter"));
     CHECK(supportsFilter && supportsFilter() == 1);
+    auto resetSwing = reinterpret_cast<GbbResetActorSwingFn>(GetProcAddress(dll, "GakuBurstBridge_ResetActorSwing"));
+    CHECK(resetSwing);
     CHECK(get(GBB_API_VERSION, nullptr) == GBB_E_ARGUMENT);
     GbbApi api{}; CHECK(get(GBB_API_VERSION, &api) == GBB_E_ARGUMENT);
     api.size = sizeof(api); api.version = GBB_API_VERSION;
@@ -36,6 +38,8 @@ int main(int argc, char** argv) {
     frame.bones[1].transform = reinterpret_cast<void*>(4); frame.bones[1].humanoid_id = 10; frame.bones[1].local_rotation.w = 1;
     // Without GameAssembly, a well-formed frame must fail before dereferencing Actor pointers.
     CHECK(api.publish(&frame) == GBB_E_UNAVAILABLE);
+    CHECK(resetSwing(0, nullptr, frame.animator) == GBB_E_ARGUMENT);
+    CHECK(resetSwing(0, frame.actor, frame.animator) == GBB_E_UNAVAILABLE);
     int otherThreadResult{}; std::thread t([&]{ otherThreadResult = api.publish(&frame); }); t.join();
     CHECK(otherThreadResult == GBB_E_THREAD);
     CHECK(api.get_status(&status) == GBB_OK && status.state == GBB_STATE_UNAVAILABLE && status.sequence == 0);
@@ -68,11 +72,13 @@ int main(int argc, char** argv) {
     CHECK(api3.clear_context(contexts[0],0)==GBB_OK);
     CHECK(api3.destroy_context(contexts[0])==GBB_OK);
     CHECK(api3.get_context_status(contexts[0],&status)==GBB_E_CONTEXT);
+    CHECK(resetSwing(contexts[0], frame.actor, frame.animator) == GBB_E_CONTEXT);
     CHECK(api3.create_context(&extra)==GBB_OK && extra!=contexts[0]);
     CHECK(api3.publish_context(contexts[0],&frame)==GBB_E_CONTEXT);
     std::thread shutdownThread([&]{ otherThreadResult = api.shutdown(); }); shutdownThread.join();
     CHECK(otherThreadResult == GBB_OK && api.shutdown() == GBB_OK);
     CHECK(api.publish(&frame) == GBB_E_SHUTDOWN);
+    CHECK(resetSwing(0, frame.actor, frame.animator) == GBB_E_SHUTDOWN);
     CHECK(api.configure(&config) == GBB_E_SHUTDOWN && api.clear(0) == GBB_E_SHUTDOWN);
     CHECK(api.get_status(&status) == GBB_OK && status.state == GBB_STATE_SHUTDOWN);
     CHECK(api3.get_context_status(extra,&status)==GBB_OK && status.state==GBB_STATE_SHUTDOWN);

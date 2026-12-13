@@ -130,6 +130,12 @@ typedef int32_t (GBB_CALL *GbbGetApiV3Fn)(uint32_t requested_version, GbbApiV3* 
 GBB_EXPORT int32_t GBB_CALL GakuBurstBridge_GetApi(uint32_t requested_version, void* api);
 /* Optional packet flag capability. Runtime profile verification is separate. */
 GBB_EXPORT uint32_t GBB_CALL GakuBurstBridge_SupportsSceneForceFilter(void);
+/* Optional native Swing reset for the live actor/animator currently published
+ * under context (zero for v2). Call on the Unity main thread between completed
+ * graph evaluations, before publishing the new pose. The successful reset
+ * consumes the previous snapshot, so publish again before evaluation. */
+typedef int32_t (GBB_CALL *GbbResetActorSwingFn)(GbbContext context, void* actor, void* animator);
+GBB_EXPORT int32_t GBB_CALL GakuBurstBridge_ResetActorSwing(GbbContext context, void* actor, void* animator);
 
 #ifdef __cplusplus
 }

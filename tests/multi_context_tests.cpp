@@ -35,6 +35,48 @@ static void FieldRead(void* object,void* field,void* out) {
     *static_cast<void**>(out)=reinterpret_cast<uintptr_t>(field)==1 ? rig.job : rig.animator;
 }
 static void* Unbox(void* object) { return object; }
+static void* animationRigs[3];
+static unsigned swingResets[3];
+static bool resetThrows;
+static void ResetMethodBody() {}
+static const MethodInfo resetMethod{reinterpret_cast<void*>(&ResetMethodBody)};
+static void* MetadataDomain() { return rigs; }
+static void* MetadataAssembly(void* domain, const char*) { return domain; }
+static void* MetadataImage(void* assembly) { return assembly; }
+static void* MetadataClass(void*, const char*, const char* name) {
+    if (!std::strcmp(name, "CampusActorController")) return reinterpret_cast<void*>(1);
+    if (!std::strcmp(name, "CampusActorAnimation")) return reinterpret_cast<void*>(3);
+    return nullptr;
+}
+static void* ResetObjectClass(void* object) {
+    for (auto& rig : animationRigs) if (object == &rig) return reinterpret_cast<void*>(3);
+    return ObjectClass(object);
+}
+static void* ResetField(void* klass, const char* name) {
+    if (!std::strcmp(name, "_actorAnimation")) return reinterpret_cast<void*>(3);
+    if (!std::strcmp(name, "_actorAnimationRig")) return reinterpret_cast<void*>(4);
+    return Field(klass, name);
+}
+static void ResetFieldRead(void* object, void* field, void* out) {
+    const auto id = reinterpret_cast<uintptr_t>(field);
+    if (id == 3) *static_cast<void**>(out) = &animationRigs[reinterpret_cast<uintptr_t>(object)-1];
+    else if (id == 4) *static_cast<void**>(out) = *static_cast<void**>(object);
+    else FieldRead(object, field, out);
+}
+static const MethodInfo* ResetMethod(void*, const char* name, int arity) {
+    return !std::strcmp(name, "ResetModel") && !arity ? &resetMethod : nullptr;
+}
+static void* MethodClass(const MethodInfo*) { return reinterpret_cast<void*>(1); }
+static const void* MethodReturnType(const MethodInfo*) { return reinterpret_cast<void*>(9); }
+static uint32_t MethodFlags(const MethodInfo*, uint32_t*) { return 0; }
+static bool MethodIsGeneric(const MethodInfo*) { return false; }
+static int ResetTypeCode(void* type) { return type == reinterpret_cast<void*>(9) ? 0x01 : TypeCode(type); }
+static void* InvokeReset(const MethodInfo* method, void* actor, void** args, void** exception) {
+    CHECK(method == &resetMethod && !args && exception);
+    ++swingResets[reinterpret_cast<uintptr_t>(actor)-1];
+    if (resetThrows) *exception = actor;
+    return nullptr;
+}
 static GbbFrame Frame(unsigned i,bool quartz=false) {
     GbbFrame f{}; f.size=sizeof(f); f.version=GBB_API_VERSION;
     f.actor=reinterpret_cast<void*>(static_cast<uintptr_t>(i+1)); f.animator=rigs[i].animator;
@@ -65,6 +107,14 @@ struct BridgeTestAccess {
     }
     static void Run() {
         Bridge b; Setup(b);
+        b.meta_.domainGet = &MetadataDomain; b.meta_.assemblyOpen = &MetadataAssembly;
+        b.meta_.assemblyImage = &MetadataImage; b.meta_.classFind = &MetadataClass;
+        b.meta_.objectClass = &ResetObjectClass; b.meta_.fieldFind = &ResetField;
+        b.meta_.fieldRead = &ResetFieldRead; b.meta_.typeCode = &ResetTypeCode;
+        b.meta_.methodFind = &ResetMethod; b.meta_.methodClass = &MethodClass;
+        b.meta_.methodReturnType = &MethodReturnType; b.meta_.methodFlags = &MethodFlags;
+        b.meta_.methodIsGeneric = &MethodIsGeneric; b.meta_.runtimeInvoke = &InvokeReset;
+        for (unsigned i = 0; i < std::size(rigs); ++i) animationRigs[i] = &rigs[i];
         GbbContext tokens[3]{};
         for (auto& token:tokens) CHECK(b.CreateContext(&token)==GBB_OK && token);
         auto* stable=b.Context(tokens[0]);
@@ -77,6 +127,22 @@ struct BridgeTestAccess {
         const auto generation=a->generation_.load();
         CHECK(b.PublishContext(tokens[1],&fb)==GBB_OK && a->generation_==generation);
         CHECK(b.PublishContext(tokens[2],&fc)==GBB_OK && a->generation_==generation);
+        auto* secondActor = b.Context(tokens[1]);
+        const auto secondGeneration = secondActor->generation_.load();
+        CHECK(b.ResetActorSwing(tokens[0], fb.actor, fb.animator) == GBB_E_BINDING);
+        animationRigs[0] = &rigs[1];
+        CHECK(b.ResetActorSwing(tokens[0], fa.actor, fa.animator) == GBB_E_BINDING && !swingResets[0]);
+        animationRigs[0] = &rigs[0];
+        CHECK(b.ResetActorSwing(tokens[0], fa.actor, fa.animator) == GBB_OK && swingResets[0] == 1);
+        CHECK(!a->current_.count && a->generation_ > generation && secondActor->generation_ == secondGeneration);
+        TestStream resetPass;
+        Bridge::SwingDetour(rigs[0].job + profile::Swing, &resetPass);
+        CHECK(!resetPass.writes && resetPass.solver == 1);
+        resetThrows = true;
+        CHECK(b.ResetActorSwing(tokens[1], fb.actor, fb.animator) == GBB_E_FAULT && secondActor->fault_ && !a->fault_);
+        resetThrows = false;
+        CHECK(b.ClearContext(tokens[1], GBB_CLEAR_RESET_FAULT) == GBB_OK);
+        CHECK(b.PublishContext(tokens[0], &fa) == GBB_OK && b.PublishContext(tokens[1], &fb) == GBB_OK);
         for (unsigned i=0;i<3;++i) {
             auto* target=b.Context(tokens[i]); CHECK(b.RouteJob(rigs[i].job)==target);
             TestStream stream; Bridge::SwingDetour(rigs[i].job+profile::Swing,&stream);
@@ -84,7 +150,7 @@ struct BridgeTestAccess {
             GbbStatus status{}; status.size=sizeof(status); status.version=GBB_API_VERSION;
             CHECK(b.ContextStatus(tokens[i],&status)==GBB_OK && status.injected && status.actor==Frame(i).actor && status.source_frame==42);
             GbbPerf perf{}; perf.size=sizeof(perf); perf.version=GBB_API_VERSION;
-            CHECK(b.ContextPerf(tokens[i],&perf)==GBB_OK && perf.publish_calls==1 && perf.solver_calls==1);
+            CHECK(b.ContextPerf(tokens[i],&perf)==GBB_OK && perf.publish_calls==(i < 2 ? 2 : 1) && perf.solver_calls==1);
         }
         // Foreign jobs forward without consuming another actor's pose.
         unsigned char unknown[1024]{}; TestStream stream;

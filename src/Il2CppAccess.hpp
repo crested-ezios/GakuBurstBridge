@@ -8,10 +8,18 @@ struct Il2CppAccess {
     void* (*assemblyOpen)(void*, const char*){};
     void* (*assemblyImage)(void*){};
     void* (*classFind)(void*, const char*, const char*){};
+    void* (*classFromType)(const void*){};
+    const char* (*className)(void*){};
+    const char* (*classNamespace)(void*){};
     void* (*classParent)(void*){};
     void* (*classType)(void*){};
     void* (*typeObject)(void*){};
     const MethodInfo* (*methodFind)(void*, const char*, int){};
+    void* (*methodClass)(const MethodInfo*){};
+    const void* (*methodReturnType)(const MethodInfo*){};
+    uint32_t (*methodFlags)(const MethodInfo*, uint32_t*){};
+    bool (*methodIsGeneric)(const MethodInfo*){};
+    void* (*runtimeInvoke)(const MethodInfo*, void*, void**, void**){};
     void* (*fieldFind)(void*, const char*){};
     void* (*fieldType)(void*){};
     int (*typeCode)(void*){};
@@ -52,6 +60,14 @@ struct Il2CppAccess {
         GBB_IMPORT(valueSize, "il2cpp_class_value_size");
         GBB_IMPORT(icall, "il2cpp_resolve_icall");
 #undef GBB_IMPORT
+        classFromType = reinterpret_cast<decltype(classFromType)>(GetProcAddress(module, "il2cpp_class_from_type"));
+        className = reinterpret_cast<decltype(className)>(GetProcAddress(module, "il2cpp_class_get_name"));
+        classNamespace = reinterpret_cast<decltype(classNamespace)>(GetProcAddress(module, "il2cpp_class_get_namespace"));
+        methodClass = reinterpret_cast<decltype(methodClass)>(GetProcAddress(module, "il2cpp_method_get_class"));
+        methodReturnType = reinterpret_cast<decltype(methodReturnType)>(GetProcAddress(module, "il2cpp_method_get_return_type"));
+        methodFlags = reinterpret_cast<decltype(methodFlags)>(GetProcAddress(module, "il2cpp_method_get_flags"));
+        methodIsGeneric = reinterpret_cast<decltype(methodIsGeneric)>(GetProcAddress(module, "il2cpp_method_is_generic"));
+        runtimeInvoke = reinterpret_cast<decltype(runtimeInvoke)>(GetProcAddress(module, "il2cpp_runtime_invoke"));
         classFields = reinterpret_cast<decltype(classFields)>(GetProcAddress(module, "il2cpp_class_get_fields"));
         fieldName = reinterpret_cast<decltype(fieldName)>(GetProcAddress(module, "il2cpp_field_get_name"));
         typeName = reinterpret_cast<decltype(typeName)>(GetProcAddress(module, "il2cpp_type_get_name"));
@@ -80,8 +96,61 @@ struct Il2CppAccess {
         void* field = Field(klass, name, type);
         return field && fieldOffset(field) - profile::BoxHeader == expected;
     }
+    int ValueOffset(void* field, int valueBytes, int fieldBytes) const {
+        if (!field || fieldBytes <= 0 || valueBytes < fieldBytes) return -1;
+        const int boxedOffset = fieldOffset(field);
+        if (boxedOffset < profile::BoxHeader) return -1;
+        const int offset = boxedOffset - profile::BoxHeader;
+        return offset <= valueBytes - fieldBytes ? offset : -1;
+    }
+    int ValueSize(void* klass) const {
+        uint32_t alignment{};
+        return klass ? valueSize(klass, &alignment) : -1;
+    }
+
+    // DMM 2026-11-08 dump, CampusActorAnimationJob.ProcessSwingSkeleton
+    // and NativeArray<T>.get_Length. These are inline value types in the job.
+    bool JobLayout(void* job, void* swing, profile::JobLayout& out) const {
+        if (!classFromType || !className || !classNamespace) return false;
+        const int jobSize = ValueSize(job);
+        const int swingSize = ValueSize(swing);
+        if (jobSize < 0 || jobSize > 4096 || swingSize <= 0) return false;
+        auto* swingField = Field(job, "_swingJobSkeleton", 0x11);
+        if (!swingField || classFromType(fieldType(swingField)) != swing) return false;
+        const int swingOffset = ValueOffset(swingField, jobSize, swingSize);
+        const int time = ValueOffset(Field(swing, "_time", 0x0c), swingSize, sizeof(float));
+        if (swingOffset <= 0 || swingOffset % alignof(void*) || time < 0 || time % alignof(float)) return false;
+
+        ArrayBuffer hair{}, arm{};
+        if (!NativeArrayBuffer(job, "_quartzDriverHairJobBones", jobSize, hair) ||
+            !NativeArrayBuffer(job, "_quartzDriverHumanoidArmJobBones", jobSize, arm) ||
+            (hair.offset < arm.offset + arm.size && arm.offset < hair.offset + hair.size) ||
+            (hair.offset < swingOffset + swingSize && swingOffset < hair.offset + hair.size) ||
+            (arm.offset < swingOffset + swingSize && swingOffset < arm.offset + arm.size)) return false;
+        out = {hair.offset + hair.buffer, arm.offset + arm.buffer, swingOffset, time};
+        return true;
+    }
     template<size_t N> bool Layout(void* klass, const profile::Field (&fields)[N]) const {
         for (const auto& field : fields) if (!Offset(klass, field.name, field.offset)) return false;
+        return true;
+    }
+private:
+    struct ArrayBuffer { int offset{}, size{}, buffer{}; };
+    bool NativeArrayBuffer(void* job, const char* name, int jobSize, ArrayBuffer& out) const {
+        auto* field = Field(job, name, 0x15);
+        auto* klass = field ? classFromType(fieldType(field)) : nullptr;
+        if (!klass) return false;
+        const char* type = className(klass);
+        const char* ns = classNamespace(klass);
+        if (!type || !ns || std::strcmp(type, "NativeArray`1") || std::strcmp(ns, "Unity.Collections")) return false;
+        const int size = ValueSize(klass);
+        const int offset = ValueOffset(field, jobSize, size);
+        const int buffer = ValueOffset(Field(klass, "m_Buffer", 0x0f), size, sizeof(void*));
+        const int length = ValueOffset(Field(klass, "m_Length", 0x08), size, sizeof(int32_t));
+        if (offset < 0 || offset % alignof(void*) || buffer < 0 || buffer % alignof(void*) ||
+            length < 0 || length % alignof(int32_t) ||
+            (buffer < length + static_cast<int>(sizeof(int32_t)) && length < buffer + static_cast<int>(sizeof(void*)))) return false;
+        out = {offset, size, buffer};
         return true;
     }
 };
