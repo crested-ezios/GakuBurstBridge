@@ -59,7 +59,11 @@ GakuMotion 在需要原生物理时，从宿主提供的 `pluginsRoot/GakuBurstB
 
 Bridge 从当前 IL2CPP 元数据读取 Campus job 的 hair、arm、Swing 与 `_time` 偏移，并检查内联类型、NativeArray 数据指针位置和字段范围。主线程扫描已加载的 Burst PE 可执行节，核对 unwind 函数、Quartz 和 Swing 的调用参数，以及 Swing 读写 `_time` 的指令。工作线程经过候选的 `GetDeltaTime` 调用且 RIP 相对槽仍指向已解析的游戏 icall 后，主线程才安装钩子。自动发现的钩子逐次核对 Swing 的 wrapper 返回地址。
 
-固定参考匹配时继续使用 `gakumas-burst-20261008-windows-x64`。自动发现成功时，`GbbStatus.profile` 为 `gakumas-burst-structural-windows-x64`，trace 中的 `swing_discovery` 记录候选数量和元数据偏移。结构路径只接入 Swing。依赖 Bridge 自动 PreQuartz 的宿主应确认所选 profile 后再将它视为含 Quartz 的原生物理。显式请求 BeforeQuartz 或袖口诊断会被拒绝，场景外力过滤也不会启用。
+固定参考匹配时继续使用 `gakumas-burst-20261008-windows-x64`。自动发现成功时，`GbbStatus.profile` 为 `gakumas-burst-structural-windows-x64`，trace 中的 `swing_discovery` 记录候选数量和元数据偏移。结构路径同样提供 Quartz 和场景外力过滤，trace 的 `quartz_discovery` 与 `force_reader_discovery` 分别记录所用 profile（`fixed` 或 `structural`）、状态和入口 RVA。
+
+- Quartz：扫描 wrapper 时记录其中唯一一次 Quartz 调用，包括 unwind 范围、参数形态和返回地址。同一个 Swing 入口可能由不同 job 类型的 wrapper 调用，所以 Bridge 等 Swing detour 看到已绑定演员的 job 经过哪个 wrapper，再采用该 wrapper 的 Quartz。尚未观察到时，自动 PreQuartz 下一帧重试，显式 BeforeQuartz 返回 `GBB_PENDING`。同一进程中观察到两个不同 wrapper 时状态为 `quartz_wrapper_ambiguous`，Quartz 保持关闭。
+- 场景外力：先按 IL2CPP 元数据核对输出布局，再在已挂钩的 Swing 入口中，从 `GetDeltaTime` 调用之后寻找以三个 rbp 相对地址为参数的直接调用。目标函数须是 unwind 表中的完整函数：开头把第二个参数保存到非易失寄存器，向输出写入 `globalForce` 与末尾计数，并把该指针作为返回值。恰好一处满足时才挂钩，结构路径不使用整函数指纹。
+- 袖口诊断仍只认固定读取点，新客户端上会报告读取点未验证，不影响注入。
 
 离线读取本机客户端的 Burst 文件（SHA-256 前缀 `92268ff3`），按固定参考的字段偏移扫描时可保留一个 SSE 和两个 AVX wrapper。两个 AVX wrapper 共用 Swing 入口、`GetDeltaTime` 返回地址和调用槽。Swing detour 只接受已选入口对应的已验证 wrapper。三项记录发生冲突时，扫描会放弃候选集。
 
