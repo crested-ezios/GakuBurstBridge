@@ -128,20 +128,19 @@ static void ProfileGuards() {
     auto* dos=reinterpret_cast<IMAGE_DOS_HEADER*>(bytes); dos->e_magic=IMAGE_DOS_SIGNATURE; dos->e_lfanew=0x80;
     auto* nt=reinterpret_cast<IMAGE_NT_HEADERS64*>(bytes+0x80); nt->Signature=IMAGE_NT_SIGNATURE;
     nt->FileHeader.Machine=IMAGE_FILE_MACHINE_AMD64; nt->OptionalHeader.Magic=IMAGE_NT_OPTIONAL_HDR64_MAGIC;
-    nt->OptionalHeader.SizeOfImage=0x200000; bytes[0x180000]=1;
-    RUNTIME_FUNCTION table[4]{}; unsigned n{};
+    const auto base=reinterpret_cast<uintptr_t>(bytes);
     for (const auto& v:profile::QuartzVariants) {
-        table[n++]={v.wrapper,v.wrapperEnd,0x180000}; table[n++]={v.quartz,v.quartzEnd,0x180000};
+        std::memset(bytes+0x1000,0,0x1ff000);
+        nt->OptionalHeader.SizeOfImage=0x200000; bytes[0x180000]=1;
+        RUNTIME_FUNCTION table[2]{{v.wrapper,v.wrapperEnd,0x180000},{v.quartz,v.quartzEnd,0x180000}};
+        if (table[0].BeginAddress>table[1].BeginAddress) std::swap(table[0],table[1]);
         std::memcpy(bytes+v.quartz,v.prefix,sizeof(v.prefix));
         for (auto call : {std::pair{v.quartzReturn,v.quartz},std::pair{v.swingReturn,v.swing}}) {
             bytes[call.first-5]=0xe8; int32_t delta=call.second-call.first; std::memcpy(bytes+call.first-4,&delta,4);
         }
         std::memcpy(bytes+v.quartzReturn-5-v.quartzArgsSize,v.quartzArgs,v.quartzArgsSize);
         std::memcpy(bytes+v.swingReturn-5-v.swingArgsSize,v.swingArgs,v.swingArgsSize);
-    }
-    CHECK(RtlAddFunctionTable(table,4,reinterpret_cast<DWORD64>(bytes)));
-    const auto base=reinterpret_cast<uintptr_t>(bytes);
-    for (const auto& v:profile::QuartzVariants) {
+        CHECK(RtlAddFunctionTable(table,2,reinterpret_cast<DWORD64>(bytes)));
         auto verify=[&]{return profile::VerifyQuartz(reinterpret_cast<HMODULE>(bytes),base+v.swing);};
         CHECK(verify()==&v);
         for (auto offset : {v.quartz, v.quartzReturn-1, v.swingReturn-1,
@@ -149,10 +148,11 @@ static void ProfileGuards() {
             bytes[offset]^=1; CHECK(!verify()); bytes[offset]^=1;
         }
         CHECK(!profile::VerifyQuartz(reinterpret_cast<HMODULE>(bytes),base+v.swing+1));
+        nt->OptionalHeader.SizeOfImage=0x80000;
+        CHECK(!verify());
+        CHECK(RtlDeleteFunctionTable(table));
     }
-    nt->OptionalHeader.SizeOfImage=0x80000;
-    CHECK(!profile::VerifyQuartz(reinterpret_cast<HMODULE>(bytes),base+profile::QuartzVariants[1].swing));
-    CHECK(RtlDeleteFunctionTable(table)); CHECK(VirtualFree(bytes,0,MEM_RELEASE));
+    CHECK(VirtualFree(bytes,0,MEM_RELEASE));
 }
 int main() {
     gbb::BridgeTestAccess::Run(); ProfileGuards();

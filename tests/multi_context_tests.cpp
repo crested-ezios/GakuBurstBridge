@@ -63,6 +63,39 @@ struct BridgeTestAccess {
             std::memcpy(rigs[i].job+profile::Hair,&hair,8); std::memcpy(rigs[i].job+profile::Arm,&arm,8);
         }
     }
+    static void RunStructuralCapabilities() {
+        Bridge bridge(false);
+        Setup(bridge);
+        // Model an already selected structural entry without installing a hook.
+        bridge.discoveredSwingEntry_ = 1;
+        bridge.activeProfile_ = profile::DiscoveredName;
+        bridge.experimentReady_ = false;
+        bridge.quartzVariant_ = nullptr;
+
+        GbbContext token{};
+        CHECK(bridge.CreateContext(&token) == GBB_OK);
+        auto* actor = bridge.Context(token);
+        auto frame = Frame(0);
+        for (const auto flag : {GBB_FRAME_BEFORE_QUARTZ, GBB_FRAME_SLEEVE_DIAGNOSTICS}) {
+            frame.flags = GBB_FRAME_INJECT | flag;
+            CHECK(bridge.PublishContext(token, &frame) == GBB_E_UNAVAILABLE);
+            TestStream rejected;
+            CHECK(!actor->BeforeSwing(rigs[0].job + profile::Swing, &rejected) && !rejected.writes);
+        }
+
+        frame.flags = GBB_FRAME_INJECT | GBB_FRAME_NO_SCENE_FORCES;
+        CHECK(bridge.PublishContext(token, &frame) == GBB_OK);
+        CHECK(!bridge.quartzTarget_ && !bridge.originalPropertyReader_ && !actor->experimentReady_);
+        TestStream stream;
+        CHECK(actor->BeforeSwing(rigs[0].job + profile::Swing, &stream) && stream.writes == 2);
+        GbbStatus status{};
+        status.size = sizeof(status);
+        status.version = GBB_API_VERSION;
+        CHECK(bridge.ContextStatus(token, &status) == GBB_OK);
+        CHECK(status.state == GBB_STATE_INJECTING && status.injected && status.writes == 2 && !status.injection_fault);
+        CHECK(std::strcmp(status.profile, profile::DiscoveredName) == 0);
+        CHECK(std::strcmp(status.detail, "scene_force_reader_profile_unverified") == 0);
+    }
     static void Run() {
         Bridge b; Setup(b);
         GbbContext tokens[3]{};
@@ -175,5 +208,6 @@ struct BridgeTestAccess {
 }
 int main() {
     gbb::BridgeTestAccess::Run();
+    gbb::BridgeTestAccess::RunStructuralCapabilities();
     std::printf("Multi-context: %u checks passed (synthetic publish, worker routing and lifecycle; no live acceptance).\n",checks);
 }
