@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 #include "GakuBurstBridge.h"
+#include "GakuSwingPhysics.h"
 #include "MinHook.h"
 #include "Il2CppAccess.hpp"
 #include "QuartzExperiment.hpp"
@@ -159,6 +160,20 @@ class Bridge {
     using PropertyReaderFn = void*(*)(const void*, void*, void*);
     struct ForceFilterScope { Bridge* actor; uint64_t generation; const SwingProbePose* pose; };
     static thread_local ForceFilterScope forceFilterScope_;
+    struct SwingInvokeFrame {
+        ForceFilterScope previousScope{};
+        bool hasProbePose{};
+        SwingProbePose probePose{};
+        Bridge* matchedTarget{};
+        uint64_t startTicks{};
+    };
+    struct SwingInvokeStack {
+        static constexpr size_t InlineCapacity = 8;
+        std::array<SwingInvokeFrame, InlineCapacity> frames{};
+        size_t depth{};
+        size_t overflowDepth{};
+    };
+    static thread_local SwingInvokeStack swingInvokeStack_;
     using DeltaFn = float(*)(void*);
     using BindFn = void(*)(void*, void*, Handle*, const void*);
     using ResolveFn = void(*)(Handle*, void*);
@@ -189,6 +204,11 @@ class Bridge {
     std::atomic<bool> swingForceCaptureRequested_{};
     bool swingForceCaptureOpen_{}; // Root, main-thread-only DumpTraces state.
     void* deltaTarget_{}; void* swingTarget_{};
+    bool hasSwingPhysicsService_{};
+    GakuSwingPhysicsServiceV1 swingPhysicsService_{};
+    bool usingSwingPhysicsService_{};
+    uint64_t swingPhysicsRegistrationId_{};
+    void* swingPhysicsTarget_{};
     SwingFn originalQuartz_{};
     void* quartzTarget_{};
     const profile::QuartzVariant* quartzVariant_{};
@@ -205,6 +225,7 @@ class Bridge {
     SleeveMuscleProbe sleeveProbe_;
     HMODULE burst_{};
     uint32_t burstSize_{};
+    profile::CleanModuleCode cleanBurstCode_{};
     profile::SwingCandidates swingCandidates_{};
     std::atomic<bool> discoveryArmed_{};
     std::atomic<uintptr_t> actualCaller_{};
@@ -468,7 +489,8 @@ class Bridge {
         burst_ = GetModuleHandleW(L"lib_burst_generated.dll");
         burstSize_ = profile::ImageSize(burst_);
         if (!burstSize_) { std::snprintf(initializationFailure_, sizeof(initializationFailure_), "lib_burst_generated.dll not loaded or PE image invalid"); return false; }
-        if (discoveredLayoutVerified_) swingCandidates_ = profile::ScanSwing(burst_, jobLayout_.swing, jobLayout_.time);
+        cleanBurstCode_.Load(burst_);
+        if (discoveredLayoutVerified_) swingCandidates_ = profile::ScanSwing(burst_, jobLayout_.swing, jobLayout_.time, &cleanBurstCode_);
         std::snprintf(initializationFailure_, sizeof(initializationFailure_), "MinHook initialization, module pin or Delta hook failed");
         const auto status = MH_Initialize();
         if (status != MH_OK && status != MH_ERROR_ALREADY_INITIALIZED) return false;
@@ -502,7 +524,7 @@ class Bridge {
             const uintptr_t caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
             CaptureTraceGuarded(self, caller, result);
             if (!self->actualCaller_.load(std::memory_order_relaxed) &&
-                (profile::VerifyMeasuredCaller(caller, self->burst_, self->deltaTarget_, self->jobLayout_) ||
+                (profile::VerifyMeasuredCaller(caller, self->burst_, self->deltaTarget_, self->jobLayout_, nullptr, &self->cleanBurstCode_) ||
                  self->ObservedCandidate(caller).entry)) {
                 uintptr_t zero{};
                 self->actualCaller_.compare_exchange_strong(zero, caller, std::memory_order_release);
@@ -572,7 +594,7 @@ class Bridge {
             return false;
         };
         const char* matchedProfile{};
-        auto verified = profile::VerifyMeasuredCaller(caller, burst_, deltaTarget_, jobLayout_, &matchedProfile);
+        auto verified = profile::VerifyMeasuredCaller(caller, burst_, deltaTarget_, jobLayout_, &matchedProfile, &cleanBurstCode_);
         profile::SwingCandidate candidate{};
         if (!verified) {
             candidate = ObservedCandidate(caller);
@@ -581,20 +603,58 @@ class Bridge {
             if (!profile::Executable(reinterpret_cast<void*>(verified))) return fail();
         }
         auto* target = reinterpret_cast<void*>(verified);
-        if (MH_CreateHook(target, reinterpret_cast<void*>(&SwingDetour), reinterpret_cast<void**>(&originalSwing_)) != MH_OK) {
-            return fail();
-        }
         if (candidate.entry)
             discoveredSwingEntry_.store(candidate.entry, std::memory_order_release);
-        if (MH_EnableHook(target) != MH_OK) {
-            MH_RemoveHook(target); originalSwing_ = nullptr;
-            return fail();
+        bool hookedViaService = false;
+        {
+            bool useService = false;
+            GakuSwingPhysicsServiceV1 service{};
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                useService = hasSwingPhysicsService_ && !stopped_.load(std::memory_order_acquire);
+                service = swingPhysicsService_;
+            }
+            if (useService) {
+                uint64_t regId = 0;
+                if (TryInstallSwingPhysicsInjector(service, this, target, regId)) {
+                    bool shutDownMidInstall = false;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        if (stopped_.load(std::memory_order_acquire)) {
+                            shutDownMidInstall = true;
+                        } else {
+                            usingSwingPhysicsService_ = true;
+                            swingPhysicsTarget_ = target;
+                            swingPhysicsRegistrationId_ = regId;
+                            hookedViaService = true;
+                        }
+                    }
+                    if (shutDownMidInstall) {
+                        ShutdownSwingPhysicsServiceGuarded(service, regId, target);
+                        return false;
+                    }
+                }
+            }
+        }
+        if (!hookedViaService) {
+            if (MH_CreateHook(target, reinterpret_cast<void*>(&SwingDetour), reinterpret_cast<void**>(&originalSwing_)) != MH_OK) {
+                discoveredSwingEntry_.store(0, std::memory_order_release);
+                return fail();
+            }
+            if (MH_EnableHook(target) != MH_OK) {
+                MH_RemoveHook(target); originalSwing_ = nullptr;
+                discoveredSwingEntry_.store(0, std::memory_order_release);
+                return fail();
+            }
         }
         swingTarget_ = target;
         if (matchedProfile) activeProfile_.store(matchedProfile, std::memory_order_release);
         else if (candidate.entry) activeProfile_.store(profile::DiscoveredName, std::memory_order_release);
         StopDiscovery();
-        State(GBB_STATE_READY, GBB_OK, "Verified native Swing hook ready; BeforeQuartz experiment OFF");
+        State(GBB_STATE_READY, GBB_OK,
+              hookedViaService
+                  ? "Verified native Swing Layer 1 injector ready; BeforeQuartz experiment OFF"
+                  : "Verified native Swing hook ready; BeforeQuartz experiment OFF");
         return true;
     }
     static void* PropertyReaderDetour(const void* table, void* output, void* stream) {
@@ -1110,6 +1170,123 @@ class Bridge {
         __try { originalSwing_(swing, stream); }
         __finally { forceFilterScope_ = previous; }
     }
+    static bool TryInstallSwingPhysicsInjector(
+        const GakuSwingPhysicsServiceV1& service,
+        Bridge* self,
+        void* target,
+        uint64_t& outRegistrationId) noexcept {
+        outRegistrationId = 0;
+        __try {
+            GakuSwingTargetDescV1 desc{};
+            desc.abiVersion = GAKU_SWING_PHYSICS_VERSION;
+            desc.structSize = sizeof(desc);
+            desc.target = target;
+            desc.targetKind = GAKU_SWING_TARGET_BURST;
+            desc.flags = GAKU_SWING_TARGET_FLAG_NONE;
+            if (!service.acquireTarget || service.acquireTarget(service.context, &desc) != GAKU_OK) {
+                return false;
+            }
+            GakuSwingPoseInjectorV1 injector{};
+            injector.abiVersion = GAKU_SWING_PHYSICS_VERSION;
+            injector.structSize = sizeof(injector);
+            injector.injectorId = "gakuburstbridge.pose-injector";
+            injector.userData = self;
+            injector.target = target;
+            injector.targetKindMask = GAKU_SWING_TARGET_MASK_BURST;
+            injector.flags = 0u;
+            injector.onBeforeProcessAnimation = &Bridge::SwingBeforeCallback;
+            injector.onAfterProcessAnimation = &Bridge::SwingAfterCallback;
+            uint64_t regId = 0;
+            if (!service.registerPoseInjector ||
+                service.registerPoseInjector(service.context, &injector, &regId) != GAKU_OK ||
+                regId == 0) {
+                if (service.releaseTarget) service.releaseTarget(service.context, target);
+                return false;
+            }
+            outRegistrationId = regId;
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+    static void ShutdownSwingPhysicsServiceGuarded(
+        const GakuSwingPhysicsServiceV1& service,
+        uint64_t registrationId,
+        void* target) noexcept {
+        __try {
+            if (registrationId && service.unregisterPoseInjector) {
+                service.unregisterPoseInjector(service.context, registrationId);
+            }
+            if (target && service.releaseTarget) {
+                service.releaseTarget(service.context, target);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    static void SwingBeforeCpp(Bridge* self, void* swing, void* stream, uintptr_t caller) noexcept {
+        if (swingInvokeStack_.depth >= SwingInvokeStack::InlineCapacity) {
+            ++swingInvokeStack_.overflowDepth;
+            return;
+        }
+        auto& frame = swingInvokeStack_.frames[swingInvokeStack_.depth++];
+        frame = {};
+        frame.previousScope = forceFilterScope_;
+
+        const auto discoveredEntry = self->discoveredSwingEntry_.load(std::memory_order_acquire);
+        if (!self->Observing() || (discoveredEntry && !self->swingCandidates_.AllowsWrapper(
+                discoveredEntry, reinterpret_cast<uintptr_t>(self->burst_), caller))) {
+            forceFilterScope_ = {};
+            return;
+        }
+        void* job = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(swing) - self->jobLayout_.swing);
+        uint64_t admittedGeneration{};
+        auto* target = self->RouteJob(job, &admittedGeneration);
+        uint64_t filterGeneration{};
+        SwingProbePose* capturePose{};
+        if (target && target->swingForceCaptureRequested_.load(std::memory_order_acquire)) {
+            frame.hasProbePose = true;
+            capturePose = &frame.probePose;
+        }
+        const bool matched = BeforeSwingGuarded(target, swing, stream, caller,
+                                                admittedGeneration, &filterGeneration, capturePose);
+        if (matched) {
+            frame.matchedTarget = target;
+            frame.startTicks = Ticks();
+            forceFilterScope_ = filterGeneration
+                ? ForceFilterScope{target, filterGeneration, capturePose}
+                : ForceFilterScope{};
+        } else {
+            forceFilterScope_ = {};
+        }
+    }
+    static void GAKU_CALL SwingBeforeCallback(
+        void* userData,
+        void*,
+        void* swing,
+        void* stream,
+        uintptr_t callerReturnAddress,
+        uint32_t) {
+        auto* self = static_cast<Bridge*>(userData);
+        if (!self) return;
+        SwingBeforeCpp(self, swing, stream, callerReturnAddress);
+    }
+    static void GAKU_CALL SwingAfterCallback(
+        void* userData,
+        void*,
+        void*,
+        void*,
+        uint32_t) {
+        if (!userData) return;
+        if (swingInvokeStack_.overflowDepth > 0) {
+            --swingInvokeStack_.overflowDepth;
+            return;
+        }
+        if (swingInvokeStack_.depth == 0) return;
+        const auto& frame = swingInvokeStack_.frames[--swingInvokeStack_.depth];
+        forceFilterScope_ = frame.previousScope;
+        if (frame.matchedTarget) {
+            frame.matchedTarget->solverTimer_.Add(Ticks() - frame.startTicks);
+        }
+    }
     static void SwingDetour(void* swing, void* stream) {
         auto* self = self_;
         const auto caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
@@ -1206,6 +1383,41 @@ public:
     }
     void ContextBoundaryFault(GbbContext token) noexcept {
         try { if (auto* runtime=Context(token)) runtime->BoundaryFault(); } catch (...) {}
+    }
+    int SetSwingPhysicsService(const void* rawService) {
+        if (owner_) return owner_->SetSwingPhysicsService(rawService);
+        if (!rawService) return GBB_E_ARGUMENT;
+        if (!MainThread(false)) return GBB_E_THREAD;
+        if (stopped_.load(std::memory_order_acquire)) return GBB_E_SHUTDOWN;
+        const auto* header = static_cast<const GakuServiceHeader*>(rawService);
+        if (header->abiVersion != GAKU_SWING_PHYSICS_VERSION) return GBB_E_VERSION;
+        if (header->structSize < sizeof(GakuSwingPhysicsServiceV1)) return GBB_E_ARGUMENT;
+        GakuSwingPhysicsServiceV1 candidate{};
+        std::memcpy(&candidate, rawService, sizeof(candidate));
+        if (!candidate.acquireTarget || !candidate.releaseTarget ||
+            !candidate.registerPoseInjector || !candidate.unregisterPoseInjector) {
+            return GBB_E_ARGUMENT;
+        }
+        if (candidate.getCapabilities) {
+            const uint32_t caps = candidate.getCapabilities(candidate.context);
+            if ((caps & GAKU_SWING_CAP_POSE_INJECTOR) == 0) return GBB_E_UNAVAILABLE;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopped_.load(std::memory_order_acquire)) return GBB_E_SHUTDOWN;
+        if (swingTarget_) {
+            if (hasSwingPhysicsService_ &&
+                swingPhysicsService_.context == candidate.context &&
+                swingPhysicsService_.acquireTarget == candidate.acquireTarget &&
+                swingPhysicsService_.releaseTarget == candidate.releaseTarget &&
+                swingPhysicsService_.registerPoseInjector == candidate.registerPoseInjector &&
+                swingPhysicsService_.unregisterPoseInjector == candidate.unregisterPoseInjector) {
+                return GBB_OK;
+            }
+            return GBB_E_UNAVAILABLE;
+        }
+        swingPhysicsService_ = candidate;
+        hasSwingPhysicsService_ = true;
+        return GBB_OK;
     }
     int Configure(const GbbConfig* config) {
         if (!config || config->size != sizeof(*config)) return GBB_E_ARGUMENT;
@@ -1317,6 +1529,10 @@ public:
         // Retained detours become forwarding-only until process exit.
         stopped_.store(true, std::memory_order_release);
         observing_.store(false, std::memory_order_release);
+        bool releaseService = false;
+        GakuSwingPhysicsServiceV1 service{};
+        uint64_t registrationId{};
+        void* registeredTarget{};
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (state_ == GBB_STATE_SHUTDOWN) return GBB_OK;
@@ -1326,6 +1542,20 @@ public:
             state_ = GBB_STATE_SHUTDOWN; result_ = GBB_E_SHUTDOWN;
             std::snprintf(detail_, sizeof(detail_), "%s", "Native bridge shut down; inert hooks and trampolines retained");
             for (auto& slot:contexts_) if (slot.runtime) slot.runtime->Shutdown();
+            if (!owner_ && usingSwingPhysicsService_) {
+                releaseService = true;
+                service = swingPhysicsService_;
+                registrationId = swingPhysicsRegistrationId_;
+                registeredTarget = swingPhysicsTarget_;
+                usingSwingPhysicsService_ = false;
+                swingPhysicsRegistrationId_ = 0;
+                swingPhysicsTarget_ = nullptr;
+            }
+            hasSwingPhysicsService_ = false;
+            swingPhysicsService_ = {};
+        }
+        if (releaseService) {
+            ShutdownSwingPhysicsServiceGuarded(service, registrationId, registeredTarget);
         }
         return GBB_OK;
     }
@@ -1640,6 +1870,7 @@ public:
 };
 Bridge* Bridge::self_{};
 thread_local Bridge::ForceFilterScope Bridge::forceFilterScope_{};
+thread_local Bridge::SwingInvokeStack Bridge::swingInvokeStack_{};
 thread_local experiment::Pair<Snapshot> Bridge::pair_{};
 thread_local experiment::WarmState Bridge::warm_{};
 thread_local std::deque<experiment::Pair<Snapshot>> Bridge::contextPairs_{};
@@ -1651,6 +1882,10 @@ Bridge instance;
 template<class F> int CppBoundary(F fn) noexcept {
     try { return fn(); }
     catch (...) { instance.BoundaryFault(); return GBB_E_FAULT; }
+}
+int GBB_CALL SetSwingPhysicsService(const void* service) {
+    __try { return CppBoundary([=] { return instance.SetSwingPhysicsService(service); }); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { return GBB_E_ARGUMENT; }
 }
 int GBB_CALL Configure(const GbbConfig* config) {
     __try { return CppBoundary([=] { return instance.Configure(config); }); }
@@ -1722,6 +1957,10 @@ int GBB_CALL ContextPerf(GbbContext token,GbbPerf* out) {
 } // namespace gbb
 
 extern "C" GBB_EXPORT uint32_t GBB_CALL GakuBurstBridge_SupportsSceneForceFilter() { return 1; }
+
+extern "C" GBB_EXPORT int32_t GBB_CALL GakuBurstBridge_SetSwingPhysicsService(const void* service) {
+    return gbb::SetSwingPhysicsService(service);
+}
 
 extern "C" GBB_EXPORT int32_t GBB_CALL GakuBurstBridge_GetApi(uint32_t version, void* raw) {
     __try {

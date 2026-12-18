@@ -1,7 +1,9 @@
 #pragma once
 #include <windows.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace gbb::profile {
 // Measured fallback profiles. Disk hashes and field definitions live in profiles/supported-build-*.json.
@@ -59,6 +61,145 @@ inline uint32_t ImageSize(HMODULE module) {
             nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC ? nt->OptionalHeader.SizeOfImage : 0;
     } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
+
+// Read-only clean PE code-section mirror loaded from disk so Burst target
+// discovery/verification still succeeds after another plugin hooks ProcessAnimation.
+struct CleanModuleCode {
+    struct Chunk {
+        uint32_t virtualAddress{};
+        std::vector<unsigned char> bytes{};
+    };
+
+    HMODULE module{};
+    uint32_t sizeOfImage{};
+    uint32_t timeDateStamp{};
+    std::vector<Chunk> chunks{};
+
+    static bool ReadLiveIdentity(HMODULE mod, uint32_t& outSize, uint32_t& outStamp) noexcept {
+        __try {
+            if (!mod) return false;
+            const auto base = reinterpret_cast<uintptr_t>(mod);
+            const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+            if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0) return false;
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+            if (nt->Signature != IMAGE_NT_SIGNATURE ||
+                nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+                nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+                nt->OptionalHeader.SizeOfImage == 0) return false;
+            outSize = nt->OptionalHeader.SizeOfImage;
+            outStamp = nt->FileHeader.TimeDateStamp;
+            return true;
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    void Clear() noexcept {
+        module = nullptr;
+        sizeOfImage = 0;
+        timeDateStamp = 0;
+        chunks.clear();
+    }
+
+    bool Load(HMODULE mod) {
+        Clear();
+        uint32_t liveSize = 0, liveStamp = 0;
+        if (!ReadLiveIdentity(mod, liveSize, liveStamp)) return false;
+
+        wchar_t path[MAX_PATH]{};
+        const DWORD pathLen = GetModuleFileNameW(mod, path, MAX_PATH);
+        if (pathLen == 0 || pathLen >= MAX_PATH) return false;
+
+        HANDLE file = CreateFileW(path, GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+
+        LARGE_INTEGER fileSize{};
+        std::vector<unsigned char> raw;
+        bool readOk = GetFileSizeEx(file, &fileSize) &&
+                      fileSize.QuadPart > static_cast<LONGLONG>(sizeof(IMAGE_DOS_HEADER)) &&
+                      fileSize.QuadPart <= 64LL * 1024LL * 1024LL;
+        if (readOk) {
+            raw.resize(static_cast<size_t>(fileSize.QuadPart));
+            size_t total = 0;
+            while (total < raw.size()) {
+                DWORD chunkRead = 0;
+                const DWORD toRead = static_cast<DWORD>((std::min)(raw.size() - total, size_t{1u << 20}));
+                if (!ReadFile(file, raw.data() + total, toRead, &chunkRead, nullptr) || chunkRead == 0) {
+                    readOk = false;
+                    break;
+                }
+                total += chunkRead;
+            }
+        }
+        CloseHandle(file);
+        if (!readOk || raw.size() < sizeof(IMAGE_DOS_HEADER)) return false;
+
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(raw.data());
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
+            static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > raw.size()) return false;
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(raw.data() + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE ||
+            nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+            nt->OptionalHeader.SizeOfImage != liveSize ||
+            nt->FileHeader.TimeDateStamp != liveStamp ||
+            nt->FileHeader.NumberOfSections == 0 ||
+            nt->FileHeader.NumberOfSections > 96) return false;
+
+        const size_t secOffset = static_cast<size_t>(dos->e_lfanew) + sizeof(*nt);
+        const size_t secBytes = static_cast<size_t>(nt->FileHeader.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER);
+        if (secOffset + secBytes > raw.size()) return false;
+        const auto* sections = reinterpret_cast<const IMAGE_SECTION_HEADER*>(raw.data() + secOffset);
+
+        for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+            const auto& sec = sections[i];
+            if (!(sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) ||
+                !(sec.Characteristics & IMAGE_SCN_MEM_READ)) continue;
+            if (!sec.Misc.VirtualSize || sec.VirtualAddress >= liveSize ||
+                sec.Misc.VirtualSize > liveSize - sec.VirtualAddress) continue;
+            if (sec.PointerToRawData >= raw.size() || sec.SizeOfRawData == 0) continue;
+
+            Chunk chunk;
+            chunk.virtualAddress = sec.VirtualAddress;
+            chunk.bytes.resize(sec.Misc.VirtualSize, 0);
+            const size_t avail = raw.size() - sec.PointerToRawData;
+            const size_t copyLen = (std::min)(
+                static_cast<size_t>(sec.Misc.VirtualSize),
+                (std::min)(static_cast<size_t>(sec.SizeOfRawData), avail));
+            std::memcpy(chunk.bytes.data(), raw.data() + sec.PointerToRawData, copyLen);
+            chunks.push_back(std::move(chunk));
+        }
+        if (chunks.empty()) return false;
+        module = mod;
+        sizeOfImage = liveSize;
+        timeDateStamp = liveStamp;
+        return true;
+    }
+
+    bool MatchesModule(HMODULE mod) const noexcept {
+        uint32_t liveSize = 0, liveStamp = 0;
+        return !chunks.empty() && mod == module &&
+               ReadLiveIdentity(mod, liveSize, liveStamp) &&
+               liveSize == sizeOfImage && liveStamp == timeDateStamp;
+    }
+
+    const unsigned char* At(uint32_t rva, size_t minBytes = 1) const noexcept {
+        for (const auto& chunk : chunks) {
+            if (rva >= chunk.virtualAddress &&
+                minBytes <= chunk.bytes.size() &&
+                rva - chunk.virtualAddress <= chunk.bytes.size() - minBytes) {
+                return chunk.bytes.data() + (rva - chunk.virtualAddress);
+            }
+        }
+        return nullptr;
+    }
+};
+
+inline bool LooksDetouredPrologue(const unsigned char* code) noexcept {
+    return code && (code[0] == 0xE9 || code[0] == 0xEB || (code[0] == 0xFF && code[1] == 0x25));
+}
 inline bool MatchesMeasuredLayout(const JobLayout& layout, const char** matchedName = nullptr) {
     for (const auto& p : MeasuredProfiles) {
         if (p.layout == layout) {
@@ -68,7 +209,9 @@ inline bool MatchesMeasuredLayout(const JobLayout& layout, const char** matchedN
     }
     return false;
 }
-inline uintptr_t VerifyCallerInProfile(uintptr_t caller, HMODULE module, void* deltaEntry, const MeasuredProfile& profile) {
+inline uintptr_t VerifyCallerInProfile(uintptr_t caller, HMODULE module, void* deltaEntry,
+                                        const MeasuredProfile& profile,
+                                        const CleanModuleCode* cleanCode = nullptr) {
     __try {
         if (!module || !deltaEntry) return 0;
         auto base = reinterpret_cast<uintptr_t>(module);
@@ -86,8 +229,15 @@ inline uintptr_t VerifyCallerInProfile(uintptr_t caller, HMODULE module, void* d
         auto* rf = RtlLookupFunctionEntry(caller, &foundBase, nullptr);
         if (!rf || foundBase != base || rf->BeginAddress != variant->begin || rf->EndAddress != variant->end) return 0;
         auto begin = base + variant->begin;
-        if (!Executable(reinterpret_cast<void*>(begin)) ||
-            std::memcmp(reinterpret_cast<void*>(begin), Entry, sizeof(Entry))) return 0;
+        const auto* beginPtr = reinterpret_cast<const unsigned char*>(begin);
+        if (!Executable(beginPtr)) return 0;
+        bool prologueMatches = std::memcmp(beginPtr, Entry, sizeof(Entry)) == 0;
+        if (!prologueMatches && cleanCode && cleanCode->MatchesModule(module) &&
+            LooksDetouredPrologue(beginPtr)) {
+            const auto* cleanBegin = cleanCode->At(variant->begin, sizeof(Entry));
+            prologueMatches = cleanBegin && std::memcmp(cleanBegin, Entry, sizeof(Entry)) == 0;
+        }
+        if (!prologueMatches) return 0;
         auto* call = reinterpret_cast<const unsigned char*>(caller - 6);
         if (call[0] != 0xff || call[1] != 0x15) return 0;
         int32_t displacement{};
@@ -100,17 +250,19 @@ inline uintptr_t VerifyCallerInProfile(uintptr_t caller, HMODULE module, void* d
     } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 inline uintptr_t VerifyMeasuredCaller(uintptr_t caller, HMODULE module, void* deltaEntry,
-                                      const JobLayout& layout, const char** matchedName = nullptr) {
+                                      const JobLayout& layout, const char** matchedName = nullptr,
+                                      const CleanModuleCode* cleanCode = nullptr) {
     for (const auto& p : MeasuredProfiles) {
         if (!(p.layout == layout)) continue;
-        if (const auto verified = VerifyCallerInProfile(caller, module, deltaEntry, p)) {
+        if (const auto verified = VerifyCallerInProfile(caller, module, deltaEntry, p, cleanCode)) {
             if (matchedName) *matchedName = p.name;
             return verified;
         }
     }
     return 0;
 }
-inline uintptr_t VerifyCaller(uintptr_t caller, HMODULE module, void* deltaEntry) {
-    return VerifyCallerInProfile(caller, module, deltaEntry, MeasuredProfiles[0]);
+inline uintptr_t VerifyCaller(uintptr_t caller, HMODULE module, void* deltaEntry,
+                              const CleanModuleCode* cleanCode = nullptr) {
+    return VerifyCallerInProfile(caller, module, deltaEntry, MeasuredProfiles[0], cleanCode);
 }
 } // namespace gbb::profile

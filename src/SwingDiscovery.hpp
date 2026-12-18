@@ -15,11 +15,13 @@ struct BurstImage {
     uint32_t size{};
     const IMAGE_SECTION_HEADER* sections{};
     unsigned sectionCount{};
+    const CleanModuleCode* cleanCode{};
 
-    bool Load(HMODULE module) {
+    bool Load(HMODULE module, const CleanModuleCode* clean = nullptr) {
         base = reinterpret_cast<uintptr_t>(module);
         size = ImageSize(module);
         if (!size) return false;
+        cleanCode = (clean && clean->MatchesModule(module)) ? clean : nullptr;
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
         if (nt->FileHeader.SizeOfOptionalHeader != sizeof(IMAGE_OPTIONAL_HEADER64) ||
@@ -31,7 +33,13 @@ struct BurstImage {
         sections = reinterpret_cast<const IMAGE_SECTION_HEADER*>(base + first);
         return true;
     }
-    const unsigned char* At(uint32_t rva) const { return reinterpret_cast<const unsigned char*>(base + rva); }
+    const void* Live(uint32_t rva) const { return reinterpret_cast<const void*>(base + rva); }
+    const unsigned char* At(uint32_t rva) const {
+        if (cleanCode) {
+            if (const auto* clean = cleanCode->At(rva)) return clean;
+        }
+        return reinterpret_cast<const unsigned char*>(base + rva);
+    }
     bool InSection(const IMAGE_SECTION_HEADER& s, uint32_t rva, uint32_t bytes) const {
         return s.Misc.VirtualSize && s.VirtualAddress < size && s.Misc.VirtualSize <= size - s.VirtualAddress &&
                rva >= s.VirtualAddress && bytes <= s.Misc.VirtualSize &&
@@ -178,7 +186,7 @@ inline bool MatchesWrapper(const BurstImage& image, uint32_t at, const QuartzVar
         // Saved-register prologue shared by the two measured Quartz forms.
         constexpr uint32_t prologueBytes = 12;
         if (quartz && quartz->BeginAddress == target && quartz != wrapper &&
-            quartz->EndAddress - target >= prologueBytes && Executable(image.At(target)) &&
+            quartz->EndAddress - target >= prologueBytes && Executable(image.Live(target)) &&
             !std::memcmp(image.At(target), form.prefix, prologueBytes)) ++matches;
     }
     return matches == 1;
@@ -188,7 +196,7 @@ inline SwingCandidate FindClockCall(const BurstImage& image, uint32_t entry, uin
     const auto* fn = image.Function(entry);
     constexpr size_t prologueBytes = 11; // Permit stack allocation size changes.
     if (!fn || fn->BeginAddress != entry || fn->EndAddress - entry < sizeof(Entry) ||
-        !Executable(image.At(entry)) || std::memcmp(image.At(entry), Entry, prologueBytes)) return {};
+        !Executable(image.Live(entry)) || std::memcmp(image.At(entry), Entry, prologueBytes)) return {};
     const uint32_t limit = entry + (std::min)(static_cast<uint32_t>(fn->EndAddress) - entry, uint32_t{512});
     SwingCandidate candidate{};
     for (uint32_t at = entry + sizeof(Entry); at + 6 < limit; ++at) {
@@ -204,10 +212,11 @@ inline SwingCandidate FindClockCall(const BurstImage& image, uint32_t entry, uin
     return candidate;
 }
 
-inline SwingCandidates ScanSwing(HMODULE module, int swingOffset, int timeOffset) {
+inline SwingCandidates ScanSwing(HMODULE module, int swingOffset, int timeOffset,
+                                 const CleanModuleCode* cleanCode = nullptr) {
     __try {
         BurstImage image;
-        if (!image.Load(module) || swingOffset <= 0 || timeOffset < 0) return {};
+        if (!image.Load(module, cleanCode) || swingOffset <= 0 || timeOffset < 0) return {};
         SwingCandidates result;
         uint32_t scanBytes{};
         for (unsigned i = 0; i < image.sectionCount; ++i) {

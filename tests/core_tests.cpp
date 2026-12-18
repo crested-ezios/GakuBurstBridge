@@ -259,6 +259,149 @@ struct BridgeTestAccess {
         abiReport.clear(); racing.AppendAbiReport(abiReport);
         CHECK(abiReport.find("\"fields_truncated\":true")!=std::string::npos);
         CHECK(racing.state_==GBB_STATE_SHUTDOWN && racing.failedInitialization_ && !racing.initialized_);
+        {
+            // Cooperative gakuloader.swing-physics v1 Layer 1 Pose Injector + LIFO cleanup + shutdown release.
+            struct MockSwingHost {
+                int acquireCalls{}, releaseCalls{}, registerCalls{}, unregisterCalls{};
+                void* acquiredTarget{};
+                uint32_t acquiredKind{};
+                void* releasedTarget{};
+                uint64_t regId{77}, unregisteredId{};
+                GakuSwingPoseInjectorV1 injector{};
+                bool failRegister{false};
+            } host;
+            GakuSwingPhysicsServiceV1 svc{};
+            svc.abiVersion = GAKU_SWING_PHYSICS_VERSION;
+            svc.structSize = sizeof(svc);
+            svc.context = &host;
+            svc.getCapabilities = [](void*) -> uint32_t {
+                return GAKU_SWING_CAP_POSE_INJECTOR | GAKU_SWING_CAP_SOLVER | GAKU_SWING_CAP_LIFO_CLEANUP;
+            };
+            svc.acquireTarget = [](void* ctx, const GakuSwingTargetDescV1* desc) -> GakuStatus {
+                auto* h = static_cast<MockSwingHost*>(ctx);
+                ++h->acquireCalls;
+                h->acquiredTarget = desc->target;
+                h->acquiredKind = desc->targetKind;
+                return GAKU_OK;
+            };
+            svc.releaseTarget = [](void* ctx, void* t) -> GakuStatus {
+                auto* h = static_cast<MockSwingHost*>(ctx);
+                ++h->releaseCalls;
+                h->releasedTarget = t;
+                return GAKU_OK;
+            };
+            svc.registerPoseInjector = [](void* ctx, const GakuSwingPoseInjectorV1* inj, uint64_t* outId) -> GakuStatus {
+                auto* h = static_cast<MockSwingHost*>(ctx);
+                ++h->registerCalls;
+                if (h->failRegister) return GAKU_E_LIMIT;
+                h->injector = *inj;
+                *outId = h->regId;
+                return GAKU_OK;
+            };
+            svc.unregisterPoseInjector = [](void* ctx, uint64_t id) -> GakuStatus {
+                auto* h = static_cast<MockSwingHost*>(ctx);
+                ++h->unregisterCalls;
+                h->unregisteredId = id;
+                return GAKU_OK;
+            };
+
+            Bridge coop(false);
+            coop.Clock();
+            coop.originalDelta_ = &Delta;
+            coop.resolve_ = &Resolve;
+            coop.readRotation_ = &Read;
+            coop.writeRotation_ = &Write;
+            coop.writePosition_ = &Position;
+            CHECK(coop.SetSwingPhysicsService(&svc) == GBB_OK);
+
+            void* fakeTarget = reinterpret_cast<void*>(0x12345000);
+            uint64_t outRegId = 0;
+            host.failRegister = true;
+            CHECK(!Bridge::TryInstallSwingPhysicsInjector(svc, &coop, fakeTarget, outRegId));
+            CHECK(host.acquireCalls == 1 && host.releaseCalls == 1 && host.releasedTarget == fakeTarget);
+
+            host.failRegister = false;
+            CHECK(Bridge::TryInstallSwingPhysicsInjector(svc, &coop, fakeTarget, outRegId) && outRegId == 77);
+            CHECK(host.acquireCalls == 2 && host.acquiredTarget == fakeTarget &&
+                  host.acquiredKind == GAKU_SWING_TARGET_BURST && host.registerCalls == 2);
+            CHECK(host.injector.target == fakeTarget &&
+                  host.injector.targetKindMask == GAKU_SWING_TARGET_MASK_BURST &&
+                  host.injector.onBeforeProcessAnimation && host.injector.onAfterProcessAnimation);
+
+            {
+                std::lock_guard<std::mutex> lock(coop.mutex_);
+                coop.usingSwingPhysicsService_ = true;
+                coop.swingPhysicsTarget_ = fakeTarget;
+                coop.swingPhysicsRegistrationId_ = outRegId;
+                coop.swingTarget_ = fakeTarget;
+            }
+            CHECK(coop.SetSwingPhysicsService(&svc) == GBB_OK);
+
+            Snapshot cs = s;
+            cs.generation = coop.generation_.load();
+            cs.ticks = Ticks();
+            cs.noSceneForces = true;
+            coop.current_ = cs;
+            TestStream cstream{};
+            std::array<unsigned char, profile::SwingPropertiesSize + 2> cprops;
+            cprops.fill(0x5a);
+            Bridge::self_ = &coop;
+            coop.propertyReaderReturn_ = 0x9999;
+
+            // 1) Normal Layer 1 Before -> PropertyReader filter -> Layer 1 After LIFO cleanup.
+            host.injector.onBeforeProcessAnimation(
+                host.injector.userData, fakeTarget, job + profile::Swing, &cstream, 0, GAKU_SWING_DISPATCH_TARGET_BURST);
+            CHECK(cstream.rotations == 2 && Bridge::forceFilterScope_.actor == &coop &&
+                  Bridge::forceFilterScope_.generation == cs.generation);
+            CHECK(coop.solverTimer_.calls.load() == 0);
+            if (Bridge::forceFilterScope_.actor) {
+                Bridge::forceFilterScope_.actor->FilterSceneForces(
+                    cprops.data() + 1, Bridge::forceFilterScope_.generation, Bridge::forceFilterScope_.pose);
+            }
+            CHECK(cprops[1 + profile::SwingSceneForceOffset] == 0);
+            host.injector.onAfterProcessAnimation(
+                host.injector.userData, fakeTarget, job + profile::Swing, &cstream,
+                GAKU_SWING_DISPATCH_TARGET_BURST | GAKU_SWING_DISPATCH_ORIGINAL_INVOKED);
+            CHECK(Bridge::forceFilterScope_.actor == nullptr && coop.solverTimer_.calls.load() == 1);
+
+            // 2) Layer 2 Solver bypasses original: After STILL performs guaranteed LIFO cleanup.
+            cstream = {};
+            coop.current_.ticks = Ticks();
+            host.injector.onBeforeProcessAnimation(
+                host.injector.userData, fakeTarget, job + profile::Swing, &cstream, 0,
+                GAKU_SWING_DISPATCH_TARGET_BURST | GAKU_SWING_DISPATCH_HAS_SOLVER);
+            CHECK(cstream.rotations == 2 && Bridge::forceFilterScope_.actor == &coop);
+            host.injector.onAfterProcessAnimation(
+                host.injector.userData, fakeTarget, job + profile::Swing, &cstream,
+                GAKU_SWING_DISPATCH_TARGET_BURST | GAKU_SWING_DISPATCH_HAS_SOLVER | GAKU_SWING_DISPATCH_ORIGINAL_BYPASSED);
+            CHECK(Bridge::forceFilterScope_.actor == nullptr && coop.solverTimer_.calls.load() == 2);
+
+            // 3) Nested Before/After restores outer ForceFilterScope in strict LIFO order.
+            cstream = {};
+            coop.current_.ticks = Ticks();
+            host.injector.onBeforeProcessAnimation(
+                host.injector.userData, fakeTarget, job + profile::Swing, &cstream, 0, GAKU_SWING_DISPATCH_TARGET_BURST);
+            CHECK(Bridge::forceFilterScope_.actor == &coop);
+            unsigned char foreignJob[1024]{};
+            host.injector.onBeforeProcessAnimation(
+                host.injector.userData, fakeTarget, foreignJob + profile::Swing, &cstream, 0, GAKU_SWING_DISPATCH_TARGET_BURST);
+            CHECK(Bridge::forceFilterScope_.actor == nullptr);
+            host.injector.onAfterProcessAnimation(
+                host.injector.userData, fakeTarget, foreignJob + profile::Swing, &cstream,
+                GAKU_SWING_DISPATCH_TARGET_BURST | GAKU_SWING_DISPATCH_ORIGINAL_INVOKED);
+            CHECK(Bridge::forceFilterScope_.actor == &coop);
+            host.injector.onAfterProcessAnimation(
+                host.injector.userData, fakeTarget, job + profile::Swing, &cstream,
+                GAKU_SWING_DISPATCH_TARGET_BURST | GAKU_SWING_DISPATCH_ORIGINAL_INVOKED);
+            CHECK(Bridge::forceFilterScope_.actor == nullptr);
+
+            // 4) Shutdown unregisters pose injector and releases target exactly once.
+            CHECK(coop.Shutdown() == GBB_OK);
+            CHECK(host.unregisterCalls == 1 && host.unregisteredId == 77);
+            CHECK(host.releaseCalls == 2 && host.releasedTarget == fakeTarget);
+            CHECK(coop.Shutdown() == GBB_OK);
+            CHECK(host.unregisterCalls == 1 && host.releaseCalls == 2);
+        }
         selfReset();
     }
     static void selfReset() { Bridge::self_=&instance; }
@@ -295,7 +438,20 @@ static void TestProfile() {
             CHECK(!profile::VerifyMeasuredCaller(caller,reinterpret_cast<HMODULE>(bytes),target,otherLayout));
             if (pi == 0) CHECK(profile::VerifyCaller(caller,reinterpret_cast<HMODULE>(bytes),target)==reinterpret_cast<uintptr_t>(bytes+v.begin));
             else CHECK(!profile::VerifyCaller(caller,reinterpret_cast<HMODULE>(bytes),target));
-            bytes[v.begin]=0x90; CHECK(!profile::VerifyMeasuredCaller(caller,reinterpret_cast<HMODULE>(bytes),target,mp.layout)); bytes[v.begin]=profile::Entry[0];
+            bytes[v.begin]=0x90; CHECK(!profile::VerifyMeasuredCaller(caller,reinterpret_cast<HMODULE>(bytes),target,mp.layout));
+            profile::CleanModuleCode clean;
+            clean.module=reinterpret_cast<HMODULE>(bytes);
+            clean.sizeOfImage=nt->OptionalHeader.SizeOfImage;
+            clean.timeDateStamp=nt->FileHeader.TimeDateStamp;
+            clean.chunks.push_back({v.begin,std::vector<unsigned char>(profile::Entry,profile::Entry+sizeof(profile::Entry))});
+            // Corrupt/NOP prologue must still fail even when a clean prologue mirror is present.
+            CHECK(!profile::VerifyMeasuredCaller(caller,reinterpret_cast<HMODULE>(bytes),target,mp.layout,nullptr,&clean));
+            // MinHook E9 and FF 25 prologues recover cleanly via the clean PE mirror.
+            bytes[v.begin]=0xE9;
+            CHECK(profile::VerifyMeasuredCaller(caller,reinterpret_cast<HMODULE>(bytes),target,mp.layout,&matchedName,&clean)==reinterpret_cast<uintptr_t>(bytes+v.begin));
+            bytes[v.begin]=0xFF; bytes[v.begin+1]=0x25;
+            CHECK(profile::VerifyMeasuredCaller(caller,reinterpret_cast<HMODULE>(bytes),target,mp.layout,&matchedName,&clean)==reinterpret_cast<uintptr_t>(bytes+v.begin));
+            std::memcpy(bytes+v.begin,profile::Entry,sizeof(profile::Entry));
             CHECK(!profile::VerifyMeasuredCaller(caller+1,reinterpret_cast<HMODULE>(bytes),target,mp.layout));
             CHECK(!profile::VerifyMeasuredCaller(caller,reinterpret_cast<HMODULE>(bytes),reinterpret_cast<void*>(1),mp.layout));
         }
@@ -386,6 +542,17 @@ static void TestSwingDiscovery() {
         std::memcpy(bytes + store + 4, &timeOffset, sizeof(timeOffset));
         const auto found = profile::ScanSwing(module, swingOffset, timeOffset);
         CHECK(found.count == 1);
+        // Simulate an already-installed MinHook E9 prologue detour on live swing entry.
+        profile::CleanModuleCode cleanScan;
+        cleanScan.module = module;
+        cleanScan.sizeOfImage = imageSize;
+        cleanScan.timeDateStamp = 0;
+        cleanScan.chunks.push_back({0x1000u, std::vector<unsigned char>(bytes + 0x1000u, bytes + 0x2000u)});
+        const unsigned char origSwingByte = bytes[swing];
+        bytes[swing] = 0xE9;
+        CHECK(!profile::ScanSwing(module, swingOffset, timeOffset).count);
+        CHECK(profile::ScanSwing(module, swingOffset, timeOffset, &cleanScan).count == 1);
+        bytes[swing] = origSwingByte;
         const auto& candidate = found.values[0];
         CHECK(candidate.entry == swing && candidate.wrapperReturn == wrapperReturn && candidate.deltaSlot == slot);
         CHECK(profile::ObservedDelta(module, candidate, base + deltaCall + 6, delta));

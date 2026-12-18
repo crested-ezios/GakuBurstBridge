@@ -5,6 +5,7 @@
 #include <string>
 #include <fstream>
 #include "GakuBurstBridge.h"
+#include "GakuSwingPhysics.h"
 extern "C" int gbb_c_layout(void);
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#expr); return 1; } } while (0)
 int main(int argc, char** argv) {
@@ -15,6 +16,29 @@ int main(int argc, char** argv) {
     using SupportsFilterFn = uint32_t (GBB_CALL*)(void);
     auto supportsFilter = reinterpret_cast<SupportsFilterFn>(GetProcAddress(dll, "GakuBurstBridge_SupportsSceneForceFilter"));
     CHECK(supportsFilter && supportsFilter() == 1);
+    auto setSwingPhysics = reinterpret_cast<GbbSetSwingPhysicsServiceFn>(
+        GetProcAddress(dll, "GakuBurstBridge_SetSwingPhysicsService"));
+    CHECK(setSwingPhysics);
+    CHECK(setSwingPhysics(nullptr) == GBB_E_ARGUMENT);
+    {
+        GakuSwingPhysicsServiceV1 svc{};
+        CHECK(setSwingPhysics(&svc) == GBB_E_VERSION);
+        svc.abiVersion = GAKU_SWING_PHYSICS_VERSION;
+        svc.structSize = sizeof(svc) - 1;
+        CHECK(setSwingPhysics(&svc) == GBB_E_ARGUMENT);
+        svc.structSize = sizeof(svc);
+        CHECK(setSwingPhysics(&svc) == GBB_E_ARGUMENT);
+        svc.acquireTarget = [](void*, const GakuSwingTargetDescV1*) -> GakuStatus { return GAKU_OK; };
+        svc.releaseTarget = [](void*, void*) -> GakuStatus { return GAKU_OK; };
+        svc.registerPoseInjector = [](void*, const GakuSwingPoseInjectorV1*, uint64_t*) -> GakuStatus { return GAKU_OK; };
+        svc.unregisterPoseInjector = [](void*, uint64_t) -> GakuStatus { return GAKU_OK; };
+        svc.getCapabilities = [](void*) -> uint32_t { return GAKU_SWING_CAP_NONE; };
+        CHECK(setSwingPhysics(&svc) == GBB_E_UNAVAILABLE);
+        svc.getCapabilities = [](void*) -> uint32_t {
+            return GAKU_SWING_CAP_POSE_INJECTOR | GAKU_SWING_CAP_LIFO_CLEANUP;
+        };
+        CHECK(setSwingPhysics(&svc) == GBB_OK);
+    }
     CHECK(get(GBB_API_VERSION, nullptr) == GBB_E_ARGUMENT);
     GbbApi api{}; CHECK(get(GBB_API_VERSION, &api) == GBB_E_ARGUMENT);
     api.size = sizeof(api); api.version = GBB_API_VERSION;
@@ -36,6 +60,19 @@ int main(int argc, char** argv) {
     frame.bones[1].transform = reinterpret_cast<void*>(4); frame.bones[1].humanoid_id = 10; frame.bones[1].local_rotation.w = 1;
     // Without GameAssembly, a well-formed frame must fail before dereferencing Actor pointers.
     CHECK(api.publish(&frame) == GBB_E_UNAVAILABLE);
+    {
+        GakuSwingPhysicsServiceV1 svc{};
+        svc.abiVersion = GAKU_SWING_PHYSICS_VERSION;
+        svc.structSize = sizeof(svc);
+        svc.acquireTarget = [](void*, const GakuSwingTargetDescV1*) -> GakuStatus { return GAKU_OK; };
+        svc.releaseTarget = [](void*, void*) -> GakuStatus { return GAKU_OK; };
+        svc.registerPoseInjector = [](void*, const GakuSwingPoseInjectorV1*, uint64_t*) -> GakuStatus { return GAKU_OK; };
+        svc.unregisterPoseInjector = [](void*, uint64_t) -> GakuStatus { return GAKU_OK; };
+        int swingThreadResult{};
+        std::thread swingThread([&]{ swingThreadResult = setSwingPhysics(&svc); });
+        swingThread.join();
+        CHECK(swingThreadResult == GBB_E_THREAD);
+    }
     int otherThreadResult{}; std::thread t([&]{ otherThreadResult = api.publish(&frame); }); t.join();
     CHECK(otherThreadResult == GBB_E_THREAD);
     CHECK(api.get_status(&status) == GBB_OK && status.state == GBB_STATE_UNAVAILABLE && status.sequence == 0);
@@ -74,6 +111,16 @@ int main(int argc, char** argv) {
     CHECK(otherThreadResult == GBB_OK && api.shutdown() == GBB_OK);
     CHECK(api.publish(&frame) == GBB_E_SHUTDOWN);
     CHECK(api.configure(&config) == GBB_E_SHUTDOWN && api.clear(0) == GBB_E_SHUTDOWN);
+    {
+        GakuSwingPhysicsServiceV1 svc{};
+        svc.abiVersion = GAKU_SWING_PHYSICS_VERSION;
+        svc.structSize = sizeof(svc);
+        svc.acquireTarget = [](void*, const GakuSwingTargetDescV1*) -> GakuStatus { return GAKU_OK; };
+        svc.releaseTarget = [](void*, void*) -> GakuStatus { return GAKU_OK; };
+        svc.registerPoseInjector = [](void*, const GakuSwingPoseInjectorV1*, uint64_t*) -> GakuStatus { return GAKU_OK; };
+        svc.unregisterPoseInjector = [](void*, uint64_t) -> GakuStatus { return GAKU_OK; };
+        CHECK(setSwingPhysics(&svc) == GBB_E_SHUTDOWN);
+    }
     CHECK(api.get_status(&status) == GBB_OK && status.state == GBB_STATE_SHUTDOWN);
     CHECK(api3.get_context_status(extra,&status)==GBB_OK && status.state==GBB_STATE_SHUTDOWN);
     CHECK(api3.create_context(&extra)==GBB_E_SHUTDOWN && api3.clear_context(contexts[1],0)==GBB_E_SHUTDOWN);
